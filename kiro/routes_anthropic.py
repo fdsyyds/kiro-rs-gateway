@@ -99,9 +99,9 @@ async def verify_anthropic_api_key(
     """
     token: Optional[str] = None
     if x_api_key:
-        token = x_api_key.strip()
+        token = x_api_key
     elif authorization and authorization.startswith("Bearer "):
-        token = authorization[len("Bearer "):].strip()
+        token = authorization[len("Bearer "):]
 
     user = keys_cache.lookup(token) if token else None
     if user:

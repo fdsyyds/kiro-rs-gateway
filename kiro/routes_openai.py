@@ -79,7 +79,7 @@ async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
         logger.warning("Access attempt without Bearer token.")
         raise HTTPException(status_code=401, detail="Invalid or missing API Key")
 
-    token = auth_header[len("Bearer "):].strip()
+    token = auth_header[len("Bearer "):]
     user = keys_cache.lookup(token)
     if not user:
         logger.warning("Access attempt with invalid API key.")

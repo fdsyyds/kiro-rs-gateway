@@ -163,6 +163,53 @@ def invalid_proxy_api_key():
     return "invalid_wrong_secret_key"
 
 
+@pytest.fixture(autouse=True)
+def _populate_test_api_key(monkeypatch):
+    """
+    Inject the value of `kiro.config.PROXY_API_KEY` into `keys_cache` so
+    legacy tests using `Bearer {PROXY_API_KEY}` / `x-api-key: PROXY_API_KEY`
+    headers keep authenticating after the hot-path validator was switched
+    from a static config compare to an in-memory dict lookup.
+
+    Also stubs `keys_cache.reload()` and `account_meta_cache.reload()` to
+    no-op so the app lifespan startup (run by TestClient) doesn't wipe the
+    injected key by selecting from an empty test admin DB.
+    """
+    from kiro.admin import keys_cache, account_meta_cache
+    from kiro.config import PROXY_API_KEY
+
+    fake_user_meta = {
+        "id": 1,
+        "name": "test_user",
+        "notes": None,
+        "enabled": True,
+    }
+    fake_key_meta = {
+        "user_id": 1,
+        "user_name": "test_user",
+        "key_id": 1,
+        "key_label": "test",
+    }
+
+    async def _stub_keys_reload():
+        keys_cache._key_to_user[PROXY_API_KEY] = fake_key_meta
+        keys_cache._users_by_id[1] = fake_user_meta
+
+    async def _stub_meta_reload():
+        return
+
+    monkeypatch.setattr(keys_cache, "reload", _stub_keys_reload)
+    monkeypatch.setattr(account_meta_cache, "reload", _stub_meta_reload)
+
+    keys_cache._key_to_user[PROXY_API_KEY] = fake_key_meta
+    keys_cache._users_by_id[1] = fake_user_meta
+
+    yield
+
+    keys_cache._key_to_user.pop(PROXY_API_KEY, None)
+    keys_cache._users_by_id.pop(1, None)
+
+
 @pytest.fixture
 def auth_headers(valid_proxy_api_key):
     """
