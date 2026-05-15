@@ -21,6 +21,7 @@ Mounted at /admin/api/*. Session-cookie authenticated. Endpoints:
 """
 
 import asyncio
+import json
 import time
 from typing import Any, Dict, List, Optional
 
@@ -444,10 +445,26 @@ async def update_account(
 ):
     if payload.config is not None:
         row = await db.fetch_one(
-            "SELECT type FROM accounts WHERE id = ?", (account_id,)
+            "SELECT type, config_json FROM accounts WHERE id = ?", (account_id,)
         )
         if not row:
             raise HTTPException(404, "Account not found")
+
+        # For refresh_token accounts the UI shows the token masked
+        # ("abc...xyz") and strips that mask client-side before sending.
+        # If the user didn't type a new token, the resulting config has
+        # no refresh_token field — which would (a) fail validation here
+        # and (b) wipe the real token when manager.update_account
+        # overwrites config_json. Restore the stored token so the
+        # update is purely additive on the other fields.
+        if row["type"] == "refresh_token" and not payload.config.get("refresh_token"):
+            try:
+                existing = json.loads(row["config_json"]) if row["config_json"] else {}
+            except (json.JSONDecodeError, TypeError):
+                existing = {}
+            if existing.get("refresh_token"):
+                payload.config["refresh_token"] = existing["refresh_token"]
+
         _validate_account_config(row["type"], payload.config)
 
     manager = get_account_manager(request)
