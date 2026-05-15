@@ -1,0 +1,13 @@
+# Prod dependencies
+fastapi
+uvicorn[standard]
+httpx
+loguru
+python-dotenv
+tiktoken
+aiosqlite
+
+# Testing dependencies
+pytest
+pytest-asyncio
+hypothesis

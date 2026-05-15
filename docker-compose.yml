@@ -1,0 +1,68 @@
+services:
+  kiro-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kiro-gateway-admin
+    ports:
+      # Host binding: 127.0.0.1 only (no LAN exposure).
+      # Port 43217 chosen to avoid conflicts with common dev tools / VPN clients.
+      # Override with KG_HOST_PORT in your .env to pick a different host port.
+      - "127.0.0.1:${KG_HOST_PORT:-43217}:8000"
+    environment:
+      # Server
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=8000
+
+      # Admin DB location (single source of truth for all persistent state)
+      - ADMIN_DB_PATH=/app/data/admin.db
+      - ADMIN_LOG_RETENTION_DAYS=${ADMIN_LOG_RETENTION_DAYS:-7}
+
+      # Optional: initial PROXY_API_KEY fallback; once set in admin panel,
+      # the DB value takes over.
+      - PROXY_API_KEY=${PROXY_API_KEY:-my-super-secret-password-123}
+
+      # Optional runtime knobs
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - DEBUG_MODE=${DEBUG_MODE:-off}
+      - VPN_PROXY_URL=${VPN_PROXY_URL:-}
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    env_file:
+      - .env
+
+    volumes:
+      # Single persistent file: admin.db holds accounts, state, users, logs, settings.
+      - ./data:/app/data
+
+      # Optional: mount host credential paths if you plan to add accounts that
+      # reference JSON/SQLite files on the host.
+      # - ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro
+      # - ~/.local/share/kiro-cli:/home/kiro/.local/share/kiro-cli
+
+      # Optional: debug logs (only used when DEBUG_MODE != off)
+      - ./debug_logs:/app/debug_logs
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+
+networks:
+  default:
+    name: kiro-gateway-admin-network

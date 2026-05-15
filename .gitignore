@@ -1,0 +1,39 @@
+# Environment
+.env
+.env.local
+credentials.json
+state.json
+
+# Admin SQLite database (runtime data, never commit)
+admin.db
+admin.db-wal
+admin.db-shm
+data/
+
+# IDE
+.vscode/
+.idea/
+.shard/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Debug logs (generated when DEBUG_MODE is enabled)
+debug_logs*/
+debug*.json
+
+# Project-specific
+_notes/
+requests/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
