@@ -1213,3 +1213,41 @@ async def regenerate_key(
 
     await keys_cache.reload()
     return {"id": key_id, "api_key": new_key}
+
+
+@router.get("/users/{user_id}/stats")
+async def user_stats(
+    user_id: int,
+    days: int = Query(7, ge=1, le=90),
+    _: dict = Depends(require_active_session),
+):
+    """Aggregated stats for one user — analogous to /accounts/{id}/stats."""
+    row = await db.fetch_one(
+        "SELECT id FROM proxy_users WHERE id = ?", (user_id,)
+    )
+    if not row:
+        raise HTTPException(404, "user not found")
+    return {
+        "summary": await stats.user_usage_summary(user_id),
+        "trend": await stats.user_daily_trend(user_id, days),
+        "models": await stats.user_model_distribution(user_id, days),
+    }
+
+
+@router.get("/users/{user_id}/recent-logs")
+async def user_recent_logs(
+    user_id: int,
+    limit: int = Query(50, ge=1, le=200),
+    _: dict = Depends(require_active_session),
+):
+    """Last N request logs for one user."""
+    row = await db.fetch_one(
+        "SELECT id FROM proxy_users WHERE id = ?", (user_id,)
+    )
+    if not row:
+        raise HTTPException(404, "user not found")
+    result = await stats.search_logs(
+        page=1, page_size=limit, user_id=user_id
+    )
+    return {"items": result["items"], "summary": result["summary"]}
+

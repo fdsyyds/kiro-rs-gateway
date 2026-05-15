@@ -140,6 +140,164 @@ async def account_model_distribution(
     ]
 
 
+def _today_start_ts() -> int:
+    return int(
+        datetime.now(_TZ_CN)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+
+
+def _month_start_ts() -> int:
+    return int(
+        datetime.now(_TZ_CN)
+        .replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+
+
+async def user_usage_summary(user_id: int) -> Dict[str, Any]:
+    """
+    Per-user usage summary, computed live from request_logs.
+
+    Unlike account stats which read the pre-aggregated account_usage_daily
+    table, user stats live exclusively in request_logs (user_id was added
+    there in the user/api-key feature). The table has an index on user_id
+    so these scans stay fast on a single-tenant deployment.
+    """
+    today_start = _today_start_ts()
+    month_start = _month_start_ts()
+
+    today_row = await admin_db.fetch_one(
+        "SELECT "
+        "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS s, "
+        "SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS f, "
+        "COALESCE(SUM(tokens),0) AS t "
+        "FROM request_logs WHERE user_id = ? AND ts >= ?",
+        (user_id, today_start),
+    )
+    month_row = await admin_db.fetch_one(
+        "SELECT "
+        "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS s, "
+        "SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS f, "
+        "COALESCE(SUM(tokens),0) AS t "
+        "FROM request_logs WHERE user_id = ? AND ts >= ?",
+        (user_id, month_start),
+    )
+
+    latency_rows = await admin_db.fetch_all(
+        "SELECT latency_ms FROM request_logs "
+        "WHERE user_id = ? AND latency_ms IS NOT NULL "
+        "ORDER BY ts DESC LIMIT 50",
+        (user_id,),
+    )
+    avg_latency = (
+        int(sum(r["latency_ms"] for r in latency_rows) / len(latency_rows))
+        if latency_rows
+        else 0
+    )
+
+    top_model_rows = await admin_db.fetch_all(
+        "SELECT model, COUNT(*) AS total "
+        "FROM request_logs "
+        "WHERE user_id = ? AND ts >= ? AND model IS NOT NULL "
+        "GROUP BY model ORDER BY total DESC LIMIT 3",
+        (user_id, month_start),
+    )
+
+    total_tokens_row = await admin_db.fetch_one(
+        "SELECT COALESCE(SUM(tokens),0) AS t FROM request_logs "
+        "WHERE user_id = ? AND tokens IS NOT NULL",
+        (user_id,),
+    )
+
+    last_active_row = await admin_db.fetch_one(
+        "SELECT ts FROM request_logs WHERE user_id = ? ORDER BY ts DESC LIMIT 1",
+        (user_id,),
+    )
+
+    today_s = (today_row["s"] or 0) if today_row else 0
+    today_f = (today_row["f"] or 0) if today_row else 0
+    month_s = (month_row["s"] or 0) if month_row else 0
+    month_f = (month_row["f"] or 0) if month_row else 0
+    month_total = month_s + month_f
+    success_rate = round((month_s / month_total) * 100, 1) if month_total > 0 else 0
+
+    return {
+        "today_success": today_s,
+        "today_failure": today_f,
+        "month_success": month_s,
+        "month_failure": month_f,
+        "avg_latency_ms": avg_latency,
+        "total_tokens": total_tokens_row["t"] if total_tokens_row else 0,
+        "today_tokens": (today_row["t"] or 0) if today_row else 0,
+        "month_tokens": (month_row["t"] or 0) if month_row else 0,
+        "last_active": last_active_row["ts"] if last_active_row else None,
+        "success_rate": success_rate,
+        "top_models": [
+            {"model": r["model"], "total": r["total"]} for r in top_model_rows
+        ],
+    }
+
+
+async def user_daily_trend(user_id: int, days: int = 7) -> List[Dict[str, Any]]:
+    """Per-day success/failure totals for one user over the last N days."""
+    start_dt = (
+        datetime.now(_TZ_CN).replace(hour=0, minute=0, second=0, microsecond=0)
+        - timedelta(days=days - 1)
+    )
+    start_ts = int(start_dt.timestamp())
+
+    rows = await admin_db.fetch_all(
+        "SELECT strftime('%Y-%m-%d', datetime(ts, 'unixepoch', '+8 hours')) AS date, "
+        "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS s, "
+        "SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS f "
+        "FROM request_logs WHERE user_id = ? AND ts >= ? "
+        "GROUP BY date ORDER BY date ASC",
+        (user_id, start_ts),
+    )
+    lookup = {r["date"]: (r["s"] or 0, r["f"] or 0) for r in rows}
+
+    trend = []
+    for i in range(days - 1, -1, -1):
+        d = _date_str(i)
+        s, f = lookup.get(d, (0, 0))
+        trend.append({"date": d, "success": s, "failure": f})
+    return trend
+
+
+async def user_model_distribution(
+    user_id: int, days: int = 30
+) -> List[Dict[str, Any]]:
+    """Requests per model for one user over the last N days."""
+    start_dt = (
+        datetime.now(_TZ_CN).replace(hour=0, minute=0, second=0, microsecond=0)
+        - timedelta(days=days - 1)
+    )
+    start_ts = int(start_dt.timestamp())
+
+    rows = await admin_db.fetch_all(
+        "SELECT model, "
+        "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS s, "
+        "SUM(CASE WHEN status_code IS NULL OR status_code >= 400 THEN 1 ELSE 0 END) AS f, "
+        "COALESCE(SUM(tokens),0) AS tokens "
+        "FROM request_logs "
+        "WHERE user_id = ? AND ts >= ? AND model IS NOT NULL "
+        "GROUP BY model ORDER BY (s + f) DESC",
+        (user_id, start_ts),
+    )
+    return [
+        {
+            "model": r["model"],
+            "success": r["s"] or 0,
+            "failure": r["f"] or 0,
+            "total": (r["s"] or 0) + (r["f"] or 0),
+            "tokens": r["tokens"] or 0,
+        }
+        for r in rows
+    ]
+
+
 async def dashboard_summary() -> Dict[str, Any]:
     """Global counters shown on the Dashboard home page."""
     today = _today_cn()

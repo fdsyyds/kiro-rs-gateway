@@ -1515,6 +1515,13 @@ const UsersPage = {
     const form = reactive({ name: "", notes: "" });
     const newKeyDialog = reactive({ visible: false, apiKey: "", userName: "" });
 
+    const statsDialogVisible = ref(false);
+    const statsUser = ref(null);
+    const statsData = ref(null);
+    const statsLogs = ref([]);
+    let statsTrendChart = null;
+    let statsModelChart = null;
+
     async function load() {
       loading.value = true;
       try {
@@ -1624,6 +1631,63 @@ const UsersPage = {
       }
     }
 
+    async function openStats(row) {
+      statsUser.value = row;
+      statsData.value = null;
+      statsLogs.value = [];
+      statsDialogVisible.value = true;
+      try {
+        const [s, l] = await Promise.all([
+          api(`/users/${row.id}/stats?days=7`),
+          api(`/users/${row.id}/recent-logs?limit=50`),
+        ]);
+        statsData.value = s;
+        statsLogs.value = l.items || [];
+        await nextTick();
+        renderStatsCharts();
+      } catch (e) {
+        ElMessage.error(e.message);
+      }
+    }
+
+    function renderStatsCharts() {
+      if (!statsData.value) return;
+      const trendEl = document.getElementById("userStatsTrend");
+      if (trendEl) {
+        if (statsTrendChart) statsTrendChart.dispose();
+        statsTrendChart = echarts.init(trendEl);
+        statsTrendChart.setOption({
+          tooltip: { trigger: "axis" },
+          legend: { data: ["成功", "失败"], top: 0 },
+          grid: { left: 40, right: 20, top: 40, bottom: 30 },
+          xAxis: { type: "category", data: statsData.value.trend.map((d) => d.date.slice(5)) },
+          yAxis: { type: "value" },
+          series: [
+            { name: "成功", type: "bar", itemStyle: { color: "#16a34a" }, data: statsData.value.trend.map((d) => d.success) },
+            { name: "失败", type: "bar", itemStyle: { color: "#dc2626" }, data: statsData.value.trend.map((d) => d.failure) },
+          ],
+        });
+      }
+      const modelEl = document.getElementById("userStatsModels");
+      if (modelEl) {
+        if (statsModelChart) statsModelChart.dispose();
+        if (statsData.value.models && statsData.value.models.length) {
+          statsModelChart = echarts.init(modelEl);
+          statsModelChart.setOption({
+            tooltip: { trigger: "item" },
+            legend: { orient: "vertical", left: "left" },
+            series: [
+              {
+                type: "pie",
+                radius: "60%",
+                data: statsData.value.models.map((m) => ({ name: m.model, value: m.total })),
+              },
+            ],
+          });
+        }
+      }
+    }
+
     function maskKey(k) {
       if (!k) return "";
       if (k.length <= 12) return k;
@@ -1641,11 +1705,16 @@ const UsersPage = {
     }
 
     onMounted(load);
+    onUnmounted(() => {
+      if (statsTrendChart) statsTrendChart.dispose();
+      if (statsModelChart) statsModelChart.dispose();
+    });
 
     return {
       loading, users, formVisible, editingUser, form, newKeyDialog,
+      statsDialogVisible, statsUser, statsData, statsLogs,
       openCreate, openEdit, save, toggleEnabled, remove, regenerateKey,
-      copyKey, maskKey, fmtRelative, fmtNum, load,
+      openStats, copyKey, maskKey, fmtRelative, fmtTime, fmtNum, load,
     };
   },
   template: `
@@ -1659,7 +1728,7 @@ const UsersPage = {
         <el-table :data="users" empty-text="暂无用户。点击右上角「新建用户」开始。">
           <el-table-column label="用户" min-width="160">
             <template #default="{ row }">
-              <div style="font-weight:600">{{ row.name }}</div>
+              <a href="javascript:void(0)" @click="openStats(row)" style="font-weight:600;color:var(--primary);text-decoration:none">{{ row.name }}</a>
               <div class="muted" style="font-size:12px" v-if="row.notes">{{ row.notes }}</div>
             </template>
           </el-table-column>
@@ -1699,8 +1768,9 @@ const UsersPage = {
             <template #default="{ row }">{{ fmtRelative(row.stats.last_used_at) }}</template>
           </el-table-column>
 
-          <el-table-column label="操作" width="220" fixed="right">
+          <el-table-column label="操作" width="280" fixed="right">
             <template #default="{ row }">
+              <el-button size="small" link @click="openStats(row)">详情</el-button>
               <el-button size="small" link @click="openEdit(row)">编辑</el-button>
               <el-button size="small" link type="warning" @click="regenerateKey(row)">重置 Key</el-button>
               <el-button size="small" link type="danger" @click="remove(row)">删除</el-button>
@@ -1738,6 +1808,82 @@ const UsersPage = {
         <template #footer>
           <el-button type="primary" @click="newKeyDialog.visible = false">我已保存</el-button>
         </template>
+      </el-dialog>
+
+      <el-dialog v-model="statsDialogVisible"
+        :title="(statsUser && statsUser.name) + ' · 7 天统计'" width="900px">
+        <div v-if="statsData">
+          <div class="stat-grid" style="margin-bottom:16px">
+            <div class="stat-card">
+              <div class="stat-label">今日成功 / 失败</div>
+              <div class="stat-value" style="font-size:20px">
+                <span style="color:var(--success)">{{ statsData.summary.today_success }}</span>
+                <span class="split">/</span>
+                <span class="secondary" style="color:var(--danger)">{{ statsData.summary.today_failure }}</span>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">本月成功 / 失败</div>
+              <div class="stat-value" style="font-size:20px">
+                <span style="color:var(--success)">{{ statsData.summary.month_success }}</span>
+                <span class="split">/</span>
+                <span class="secondary" style="color:var(--danger)">{{ statsData.summary.month_failure }}</span>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">平均延迟</div>
+              <div class="stat-value" style="font-size:20px">{{ statsData.summary.avg_latency_ms }}ms</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">本月 Tokens</div>
+              <div class="stat-value" style="font-size:20px">{{ fmtNum(statsData.summary.month_tokens) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">累计 Tokens</div>
+              <div class="stat-value" style="font-size:20px">{{ fmtNum(statsData.summary.total_tokens) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">本月成功率</div>
+              <div class="stat-value" style="font-size:20px">{{ statsData.summary.success_rate }}%</div>
+            </div>
+          </div>
+
+          <div style="font-weight:600;margin:16px 0 8px">每日请求</div>
+          <div id="userStatsTrend" style="width:100%;height:220px"></div>
+
+          <div style="font-weight:600;margin:16px 0 8px">模型分布</div>
+          <div v-if="statsData.models && statsData.models.length" id="userStatsModels" style="width:100%;height:260px"></div>
+          <div v-else class="muted" style="text-align:center;padding:20px">暂无模型调用记录</div>
+
+          <div style="font-weight:600;margin:24px 0 8px">最近 50 次请求</div>
+          <el-table :data="statsLogs" empty-text="暂无请求记录" size="small" max-height="320">
+            <el-table-column label="时间" width="160">
+              <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
+            </el-table-column>
+            <el-table-column prop="model" label="模型" min-width="140" />
+            <el-table-column label="账号" min-width="140">
+              <template #default="{ row }">
+                <span :title="row.account_email || row.account_id">
+                  {{ row.account_email || row.account_alias || '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="80">
+              <template #default="{ row }">
+                <el-tag v-if="row.status_code && row.status_code < 400" type="success" size="small">{{ row.status_code }}</el-tag>
+                <el-tag v-else-if="row.status_code" type="danger" size="small">{{ row.status_code }}</el-tag>
+                <el-tag v-else type="info" size="small">—</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="延迟" width="90">
+              <template #default="{ row }">{{ row.latency_ms ? row.latency_ms + 'ms' : '—' }}</template>
+            </el-table-column>
+            <el-table-column label="Tokens" width="90">
+              <template #default="{ row }">{{ fmtNum(row.tokens) }}</template>
+            </el-table-column>
+          </el-table>
+        </div>
+        <div v-else style="text-align:center;padding:40px" v-loading="true"></div>
       </el-dialog>
     </div>
   `,
