@@ -401,6 +401,12 @@ const DashboardPage = {
             <el-table-column label="时间" width="180">
               <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
             </el-table-column>
+            <el-table-column label="用户" width="120" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span v-if="row.user_name">{{ row.user_name }}</span>
+                <span v-else class="muted">—</span>
+              </template>
+            </el-table-column>
             <el-table-column label="账号" show-overflow-tooltip>
               <template #default="{ row }">
                 {{ row.account_email || row.account_alias || row.account_id }}
@@ -1498,13 +1504,267 @@ const AccountsPage = {
 };
 
 // ---------------------------------------------------------------------------
+// Users (proxy users + api keys)
+// ---------------------------------------------------------------------------
+const UsersPage = {
+  setup() {
+    const loading = ref(false);
+    const users = ref([]);
+    const formVisible = ref(false);
+    const editingUser = ref(null);
+    const form = reactive({ name: "", notes: "" });
+    const newKeyDialog = reactive({ visible: false, apiKey: "", userName: "" });
+
+    async function load() {
+      loading.value = true;
+      try {
+        const res = await api("/users");
+        users.value = res.items;
+      } catch (e) {
+        ElMessage.error(e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    function openCreate() {
+      editingUser.value = null;
+      form.name = "";
+      form.notes = "";
+      formVisible.value = true;
+    }
+
+    function openEdit(row) {
+      editingUser.value = row;
+      form.name = row.name;
+      form.notes = row.notes || "";
+      formVisible.value = true;
+    }
+
+    async function save() {
+      if (!form.name.trim()) return ElMessage.warning("请填写用户名");
+      try {
+        if (editingUser.value) {
+          await api("/users/" + editingUser.value.id, {
+            method: "PUT",
+            body: { name: form.name, notes: form.notes },
+          });
+          ElMessage.success("已更新");
+        } else {
+          const res = await api("/users", {
+            method: "POST",
+            body: { name: form.name, notes: form.notes },
+          });
+          if (res.keys && res.keys.length > 0) {
+            newKeyDialog.apiKey = res.keys[0].api_key;
+            newKeyDialog.userName = res.name;
+            newKeyDialog.visible = true;
+          }
+        }
+        formVisible.value = false;
+        await load();
+      } catch (e) {
+        ElMessage.error(e.message);
+      }
+    }
+
+    async function toggleEnabled(row) {
+      try {
+        await api("/users/" + row.id, {
+          method: "PUT",
+          body: { enabled: !row.enabled },
+        });
+        await load();
+      } catch (e) {
+        ElMessage.error(e.message);
+        await load();
+      }
+    }
+
+    async function remove(row) {
+      try {
+        await ElMessageBox.confirm(
+          `确定删除用户「${row.name}」？\n所有关联的 API Key 将立即失效，但历史请求日志会保留。`,
+          "确认删除",
+          { type: "warning" }
+        );
+        await api("/users/" + row.id, { method: "DELETE" });
+        ElMessage.success("已删除");
+        await load();
+      } catch (e) {
+        if (e?.message) ElMessage.error(e.message);
+      }
+    }
+
+    async function regenerateKey(row) {
+      const key = row.keys && row.keys[0];
+      if (!key) return;
+      try {
+        await ElMessageBox.confirm(
+          `重置「${row.name}」的 API Key？\n旧 Key 会立即失效，所有正在使用的客户端必须更换为新 Key。`,
+          "确认重置",
+          { type: "warning" }
+        );
+        const res = await api("/keys/" + key.id + "/regenerate", { method: "POST" });
+        newKeyDialog.apiKey = res.api_key;
+        newKeyDialog.userName = row.name;
+        newKeyDialog.visible = true;
+        await load();
+      } catch (e) {
+        if (e?.message) ElMessage.error(e.message);
+      }
+    }
+
+    async function copyKey(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ElMessage.success("已复制到剪贴板");
+      } catch {
+        ElMessage.warning("复制失败，请手动选择文本");
+      }
+    }
+
+    function maskKey(k) {
+      if (!k) return "";
+      if (k.length <= 12) return k;
+      return k.slice(0, 6) + "..." + k.slice(-4);
+    }
+
+    function fmtRelative(ts) {
+      if (!ts) return "—";
+      const now = Date.now() / 1000;
+      const diff = now - ts;
+      if (diff < 60) return Math.max(1, Math.floor(diff)) + " 秒前";
+      if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+      if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+      return Math.floor(diff / 86400) + " 天前";
+    }
+
+    onMounted(load);
+
+    return {
+      loading, users, formVisible, editingUser, form, newKeyDialog,
+      openCreate, openEdit, save, toggleEnabled, remove, regenerateKey,
+      copyKey, maskKey, fmtRelative, fmtNum, load,
+    };
+  },
+  template: `
+    <div v-loading="loading">
+      <div class="page-header" style="display:flex;justify-content:space-between;align-items:center">
+        <h1 class="page-title">用户管理</h1>
+        <el-button type="primary" @click="openCreate">+ 新建用户</el-button>
+      </div>
+
+      <div class="card">
+        <el-table :data="users" empty-text="暂无用户。点击右上角「新建用户」开始。">
+          <el-table-column label="用户" min-width="160">
+            <template #default="{ row }">
+              <div style="font-weight:600">{{ row.name }}</div>
+              <div class="muted" style="font-size:12px" v-if="row.notes">{{ row.notes }}</div>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="API Key" min-width="280">
+            <template #default="{ row }">
+              <div v-if="row.keys && row.keys.length > 0" style="display:flex;gap:6px;align-items:center">
+                <code style="font-family:var(--font-mono);font-size:12px" :title="row.keys[0].api_key">
+                  {{ maskKey(row.keys[0].api_key) }}
+                </code>
+                <el-button size="small" link @click="copyKey(row.keys[0].api_key)">复制</el-button>
+                <el-tag v-if="!row.keys[0].enabled" size="small" type="info">已禁用</el-tag>
+              </div>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="状态" width="100">
+            <template #default="{ row }">
+              <el-switch :model-value="row.enabled" @change="toggleEnabled(row)" />
+            </template>
+          </el-table-column>
+
+          <el-table-column label="今日" width="80">
+            <template #default="{ row }">{{ fmtNum(row.stats.today_requests) }}</template>
+          </el-table-column>
+
+          <el-table-column label="总请求" width="100">
+            <template #default="{ row }">{{ fmtNum(row.stats.total_requests) }}</template>
+          </el-table-column>
+
+          <el-table-column label="总 Tokens" width="120">
+            <template #default="{ row }">{{ fmtNum(row.stats.total_tokens) }}</template>
+          </el-table-column>
+
+          <el-table-column label="最后使用" width="120">
+            <template #default="{ row }">{{ fmtRelative(row.stats.last_used_at) }}</template>
+          </el-table-column>
+
+          <el-table-column label="操作" width="220" fixed="right">
+            <template #default="{ row }">
+              <el-button size="small" link @click="openEdit(row)">编辑</el-button>
+              <el-button size="small" link type="warning" @click="regenerateKey(row)">重置 Key</el-button>
+              <el-button size="small" link type="danger" @click="remove(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <el-dialog v-model="formVisible"
+                 :title="editingUser ? '编辑用户' : '新建用户'"
+                 width="480px">
+        <el-form label-width="80px">
+          <el-form-item label="用户名" required>
+            <el-input v-model="form.name" maxlength="64" placeholder="比如：老王、自己、VSCode" />
+          </el-form-item>
+          <el-form-item label="备注">
+            <el-input v-model="form.notes" type="textarea" :rows="2" placeholder="可选" />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="formVisible = false">取消</el-button>
+          <el-button type="primary" @click="save">保存</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog v-model="newKeyDialog.visible" title="API Key 已生成" width="560px" :close-on-click-modal="false">
+        <p style="margin-top:0">用户 <strong>{{ newKeyDialog.userName }}</strong> 的 API Key：</p>
+        <div style="display:flex;gap:8px;align-items:center">
+          <el-input :model-value="newKeyDialog.apiKey" readonly style="font-family:var(--font-mono)" />
+          <el-button type="primary" @click="copyKey(newKeyDialog.apiKey)">复制</el-button>
+        </div>
+        <div class="muted" style="margin-top:12px;font-size:13px">
+          请立即复制保存。Key 之后仍然可以在用户列表查看，但建议把它保管在安全的地方。
+        </div>
+        <template #footer>
+          <el-button type="primary" @click="newKeyDialog.visible = false">我已保存</el-button>
+        </template>
+      </el-dialog>
+    </div>
+  `,
+};
+
+
+// ---------------------------------------------------------------------------
 // Logs
 // ---------------------------------------------------------------------------
 const LogsPage = {
   setup() {
     const loading = ref(false);
     const data = ref({ items: [], total: 0, page: 1, page_size: 50 });
-    const filters = reactive({ account_id: "", model: "", status: "" });
+    const filters = reactive({ account_id: "", model: "", status: "", user_id: "" });
+    const userOptions = ref([]);
+
+    async function loadUsers() {
+      try {
+        const res = await api("/users");
+        userOptions.value = (res.items || []).map((u) => ({
+          id: u.id, name: u.name,
+        }));
+      } catch (e) {
+        // Non-fatal: filter just won't be populated
+        console.warn("loadUsers failed", e);
+      }
+    }
 
     async function load() {
       loading.value = true;
@@ -1516,6 +1776,7 @@ const LogsPage = {
         if (filters.account_id) params.append("account_id", filters.account_id);
         if (filters.model) params.append("model", filters.model);
         if (filters.status) params.append("status", filters.status);
+        if (filters.user_id) params.append("user_id", filters.user_id);
         data.value = await api("/logs?" + params.toString());
       } catch (e) {
         ElMessage.error(e.message);
@@ -1526,16 +1787,16 @@ const LogsPage = {
 
     function pageChange(p) { data.value.page = p; load(); }
     function resetFilters() {
-      filters.account_id = ""; filters.model = ""; filters.status = "";
+      filters.account_id = ""; filters.model = ""; filters.status = ""; filters.user_id = "";
       data.value.page = 1; load();
     }
 
-    onMounted(load);
+    onMounted(() => { loadUsers(); load(); });
     function rowClassName({ row }) {
       if (row.status_code && row.status_code >= 400) return "row-error";
       return "";
     }
-    return { loading, data, filters, load, pageChange, resetFilters, fmtTime, fmtNum, rowClassName };
+    return { loading, data, filters, userOptions, load, pageChange, resetFilters, fmtTime, fmtNum, rowClassName };
   },
   template: `
     <div v-loading="loading">
@@ -1564,6 +1825,11 @@ const LogsPage = {
       </div>
       <div class="card" style="margin-bottom:16px">
         <el-form inline>
+          <el-form-item label="用户">
+            <el-select v-model="filters.user_id" placeholder="全部用户" clearable filterable style="width:180px">
+              <el-option v-for="u in userOptions" :key="u.id" :label="u.name" :value="u.id" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="账号">
             <el-input v-model="filters.account_id" placeholder="account id" clearable style="width:200px" />
           </el-form-item>
@@ -1585,6 +1851,12 @@ const LogsPage = {
         <el-table :data="data.items" size="small" empty-text="无记录" :row-class-name="rowClassName">
           <el-table-column label="时间" width="180">
             <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
+          </el-table-column>
+          <el-table-column label="用户" width="120" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span v-if="row.user_name">{{ row.user_name }}</span>
+              <span v-else class="muted">—</span>
+            </template>
           </el-table-column>
           <el-table-column label="账号" show-overflow-tooltip>
             <template #default="{ row }">
@@ -1730,7 +2002,7 @@ const SettingsPage = {
 // Root App
 // ---------------------------------------------------------------------------
 const App = {
-  components: { LoginPage, ChangePasswordPage, DashboardPage, AccountsPage, LogsPage, SettingsPage },
+  components: { LoginPage, ChangePasswordPage, DashboardPage, AccountsPage, UsersPage, LogsPage, SettingsPage },
   setup() {
     const currentUser = ref(null);
     const currentPage = ref("dashboard");
@@ -1769,6 +2041,7 @@ const App = {
     const menu = [
       { key: "dashboard", label: "概览" },
       { key: "accounts", label: "账号" },
+      { key: "users", label: "用户" },
       { key: "logs", label: "日志" },
       { key: "settings", label: "设置" },
     ];
@@ -1814,6 +2087,7 @@ const App = {
 
         <dashboard-page v-if="currentPage === 'dashboard'" />
         <accounts-page v-else-if="currentPage === 'accounts'" />
+        <users-page v-else-if="currentPage === 'users'" />
         <logs-page v-else-if="currentPage === 'logs'" />
         <settings-page v-else-if="currentPage === 'settings'" @logout="onLogout" />
       </main>

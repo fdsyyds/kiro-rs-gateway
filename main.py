@@ -95,6 +95,7 @@ from kiro.admin.routes import router as admin_router
 from kiro.admin.hooks import run_retention_cleanup
 from kiro.admin import settings_cache
 from kiro.admin import keys_cache
+from kiro.admin import account_meta_cache
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
@@ -255,6 +256,10 @@ async def lifespan(app: FastAPI):
             "No proxy users configured. All /v1/* requests will return 401. "
             "Open the admin panel at /admin to create your first user and key."
         )
+
+    # 1d. Load account metadata (alias + email) into a process-local dict so
+    #     log queries can enrich rows in Python instead of joining tables.
+    await account_meta_cache.reload()
 
     # 2. Shared HTTP client with connection pooling.
     limits = httpx.Limits(

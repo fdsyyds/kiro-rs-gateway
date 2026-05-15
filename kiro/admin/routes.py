@@ -37,7 +37,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from kiro.admin import auth, db, stats, account_info as info_mod, auth_flows, keys_cache
+from kiro.admin import auth, db, stats, account_info as info_mod, auth_flows, keys_cache, account_meta_cache
 from kiro.admin.auth import (
     SESSION_COOKIE_NAME,
     authenticate,
@@ -419,6 +419,7 @@ async def create_account(
     if payload.enabled:
         asyncio.create_task(_safe_refresh_info(manager, account.id))
 
+    await account_meta_cache.reload()
     return await _account_to_dict(account)
 
 
@@ -427,6 +428,11 @@ async def _safe_refresh_info(manager, account_id: str) -> None:
         await info_mod.refresh_account_info(manager, account_id)
     except Exception as e:
         logger.debug(f"Background refresh_account_info failed for {account_id}: {e}")
+    # Email may have changed (e.g. first time we learned it from Kiro).
+    try:
+        await account_meta_cache.reload()
+    except Exception as e:
+        logger.debug(f"account_meta_cache reload failed: {e}")
 
 
 @router.put("/accounts/{account_id}")
@@ -456,6 +462,7 @@ async def update_account(
 
     in_mem = manager.get_account(account_id)
     if in_mem:
+        await account_meta_cache.reload()
         return await _account_to_dict(in_mem)
 
     row = await db.fetch_one(
@@ -464,6 +471,7 @@ async def update_account(
     )
     if not row:
         raise HTTPException(404, "Account not found")
+    await account_meta_cache.reload()
     return {
         "id": row["id"],
         "alias": row["alias"],
@@ -482,6 +490,7 @@ async def delete_account(
 ):
     manager = get_account_manager(request)
     await manager.remove_account(account_id)
+    await account_meta_cache.reload()
     return {"ok": True}
 
 
@@ -688,9 +697,12 @@ async def list_logs(
     account_id: Optional[str] = None,
     model: Optional[str] = None,
     status_filter: Optional[str] = Query(None, alias="status"),
+    user_id: Optional[int] = None,
     _: dict = Depends(require_active_session),
 ):
-    return await stats.search_logs(page, page_size, account_id, model, status_filter)
+    return await stats.search_logs(
+        page, page_size, account_id, model, status_filter, user_id
+    )
 
 
 # ---------------------------------------------------------------------------
