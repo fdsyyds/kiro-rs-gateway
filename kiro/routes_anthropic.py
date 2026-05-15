@@ -35,8 +35,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from loguru import logger
 
-from kiro.config import PROXY_API_KEY, VPN_PROXY_URL
-from kiro.admin.settings_cache import get_effective_proxy_api_key, resolve_proxy_url
+from kiro.config import VPN_PROXY_URL
+from kiro.admin.settings_cache import resolve_proxy_url
+from kiro.admin import keys_cache
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicCountTokensRequest,
@@ -78,32 +79,36 @@ async def verify_anthropic_api_key(
 ) -> bool:
     """
     Verify API key for Anthropic API.
-    
+
     Supports two authentication methods:
     1. x-api-key header (Anthropic native)
     2. Authorization: Bearer header (for compatibility)
-    
+
+    Keys are looked up from the in-memory keys_cache (rebuilt whenever the
+    admin panel mutates users/keys), so validation is O(1).
+
     Args:
         x_api_key: Value from x-api-key header
         authorization: Value from Authorization header
-    
+
     Returns:
         True if key is valid
-    
+
     Raises:
         HTTPException: 401 if key is invalid or missing
     """
-    # Resolve the currently active key (admin panel override > .env fallback).
-    effective_key = await get_effective_proxy_api_key(PROXY_API_KEY)
+    token: Optional[str] = None
+    if x_api_key:
+        token = x_api_key.strip()
+    elif authorization and authorization.startswith("Bearer "):
+        token = authorization[len("Bearer "):].strip()
 
-    # Check x-api-key first (Anthropic native)
-    if x_api_key and x_api_key == effective_key:
+    user = keys_cache.lookup(token) if token else None
+    if user:
+        keys_cache.set_current_user_id(user["user_id"])
+        keys_cache.mark_used(user["key_id"])
         return True
 
-    # Fall back to Authorization: Bearer
-    if authorization and authorization == f"Bearer {effective_key}":
-        return True
-    
     logger.warning("Access attempt with invalid API key (Anthropic endpoint)")
     raise HTTPException(
         status_code=401,

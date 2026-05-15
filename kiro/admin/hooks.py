@@ -15,6 +15,7 @@ from typing import Optional
 from loguru import logger
 
 from kiro.admin import db as admin_db
+from kiro.admin import keys_cache
 
 _TZ_CN = timezone(timedelta(hours=8))
 
@@ -32,6 +33,7 @@ async def _write(
     api_type: str,
     success: bool,
     tokens: Optional[int] = None,
+    user_id: Optional[int] = None,
 ) -> None:
     ts = int(time.time())
     today = _today_cn()
@@ -40,9 +42,9 @@ async def _write(
         async with admin_db.connection() as conn:
             await conn.execute(
                 "INSERT INTO request_logs "
-                "(ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type),
+                "(ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type, user_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type, user_id),
             )
 
             if account_id and model:
@@ -87,11 +89,15 @@ def record_request(
     Fire-and-forget request log write.
 
     Safe to call from inside request handlers; never raises.
+
+    Pulls the current proxy user id from the keys_cache context var so
+    callers (account_manager.report_*) don't need to pass it explicitly.
     """
     try:
         loop = asyncio.get_running_loop()
+        user_id = keys_cache.get_current_user_id()
         loop.create_task(
-            _write(account_id, model, status_code, latency_ms, error_reason, api_type, success, tokens)
+            _write(account_id, model, status_code, latency_ms, error_reason, api_type, success, tokens, user_id)
         )
     except RuntimeError:
         # No running loop (shouldn't happen in FastAPI) - skip logging silently.

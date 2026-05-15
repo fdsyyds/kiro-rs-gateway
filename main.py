@@ -63,7 +63,6 @@ from kiro.config import (
     REGION,
     KIRO_CREDS_FILE,
     KIRO_CLI_DB_FILE,
-    PROXY_API_KEY,
     LOG_LEVEL,
     SERVER_HOST,
     SERVER_PORT,
@@ -95,6 +94,7 @@ from kiro.admin import db as admin_db
 from kiro.admin.routes import router as admin_router
 from kiro.admin.hooks import run_retention_cleanup
 from kiro.admin import settings_cache
+from kiro.admin import keys_cache
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
@@ -246,6 +246,16 @@ async def lifespan(app: FastAPI):
     #     (streaming, retention cleanup) read from DB instead of env-only values.
     await settings_cache.reload_from_db()
 
+    # 1c. Load proxy users + api keys into the in-process cache. Hot path
+    #     `verify_*_api_key` reads from this dict directly (no SQLite hit).
+    await keys_cache.reload()
+    keys_cache.start_background_flush()
+    if not keys_cache.has_any_user():
+        logger.warning(
+            "No proxy users configured. All /v1/* requests will return 401. "
+            "Open the admin panel at /admin to create your first user and key."
+        )
+
     # 2. Shared HTTP client with connection pooling.
     limits = httpx.Limits(
         max_connections=100,
@@ -312,6 +322,13 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
+
+    # Stop the keys_cache background flush (and force a final flush so any
+    # buffered last_used_at values land in SQLite).
+    try:
+        await keys_cache.stop_background_flush()
+    except Exception as e:
+        logger.warning(f"keys_cache shutdown flush failed: {e}")
 
     try:
         await app.state.account_manager._save_state()

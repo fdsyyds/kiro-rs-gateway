@@ -37,7 +37,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from kiro.admin import auth, db, stats, account_info as info_mod, auth_flows
+from kiro.admin import auth, db, stats, account_info as info_mod, auth_flows, keys_cache
 from kiro.admin.auth import (
     SESSION_COOKIE_NAME,
     authenticate,
@@ -176,6 +176,28 @@ class KiroLocalImport(BaseModel):
 
 class CredentialsBatchImport(BaseModel):
     payload: Any  # dict / list / {"accounts":[...]}
+
+
+# --- proxy users / api keys ---------------------------------------------
+
+class ProxyUserCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    notes: Optional[str] = None
+
+
+class ProxyUserUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    notes: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+class ProxyKeyCreate(BaseModel):
+    label: Optional[str] = None
+
+
+class ProxyKeyUpdate(BaseModel):
+    label: Optional[str] = None
+    enabled: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -677,7 +699,6 @@ async def list_logs(
 
 # Allowed settings keys — whitelist to avoid arbitrary writes.
 ALLOWED_SETTING_KEYS = {
-    "proxy_api_key",          # replaces PROXY_API_KEY env
     "vpn_proxy_url",
     "log_retention_days",
     "fake_reasoning_handling",
@@ -687,15 +708,8 @@ ALLOWED_SETTING_KEYS = {
 @router.get("/settings")
 async def get_settings(_: dict = Depends(require_active_session)):
     values = await db.get_all_settings()
-    # Only return whitelisted keys, mask proxy_api_key
-    out: Dict[str, str] = {}
-    for k in ALLOWED_SETTING_KEYS:
-        v = values.get(k, "")
-        if k == "proxy_api_key" and v:
-            out[k] = v[:4] + "****" + v[-4:] if len(v) > 8 else "****"
-        else:
-            out[k] = v
-    return out
+    # Only return whitelisted keys.
+    return {k: values.get(k, "") for k in ALLOWED_SETTING_KEYS}
 
 
 @router.put("/settings")
@@ -896,3 +910,294 @@ async def auth_credentials_import(
             skipped.append({"alias": entry.get("alias"), "error": str(e)})
 
     return {"ok": True, "created": created, "skipped": skipped, "total": len(entries)}
+
+
+# ---------------------------------------------------------------------------
+# Proxy users + API keys
+# ---------------------------------------------------------------------------
+
+async def _serialize_user_row(row) -> Dict[str, Any]:
+    """Look up a user's keys and aggregate stats. Cheap (small tables)."""
+    keys = await db.fetch_all(
+        "SELECT id, api_key, label, enabled, last_used_at, created_at "
+        "FROM proxy_api_keys WHERE user_id = ? ORDER BY id",
+        (row["id"],),
+    )
+
+    total_row = await db.fetch_one(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(tokens),0) AS tokens, "
+        "MAX(ts) AS last_ts "
+        "FROM request_logs WHERE user_id = ?",
+        (row["id"],),
+    )
+    today_start = int(time.time()) - (int(time.time()) % 86400)
+    today_row = await db.fetch_one(
+        "SELECT COUNT(*) AS total FROM request_logs "
+        "WHERE user_id = ? AND ts >= ?",
+        (row["id"], today_start),
+    )
+
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "notes": row["notes"],
+        "enabled": bool(row["enabled"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "keys": [
+            {
+                "id": k["id"],
+                "api_key": k["api_key"],
+                "label": k["label"],
+                "enabled": bool(k["enabled"]),
+                "last_used_at": k["last_used_at"],
+                "created_at": k["created_at"],
+            }
+            for k in keys
+        ],
+        "stats": {
+            "total_requests": total_row["total"] if total_row else 0,
+            "total_tokens": total_row["tokens"] if total_row else 0,
+            "last_used_at": total_row["last_ts"] if total_row else None,
+            "today_requests": today_row["total"] if today_row else 0,
+        },
+    }
+
+
+@router.get("/users")
+async def list_users(_: dict = Depends(require_active_session)):
+    rows = await db.fetch_all(
+        "SELECT id, name, notes, enabled, created_at, updated_at "
+        "FROM proxy_users ORDER BY id"
+    )
+    return {"items": [await _serialize_user_row(r) for r in rows]}
+
+
+@router.post("/users")
+async def create_user(
+    payload: ProxyUserCreate,
+    _: dict = Depends(require_active_session),
+):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(400, "name must not be empty")
+
+    now = int(time.time())
+    try:
+        async with db.connection() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO proxy_users (name, notes, enabled, created_at, updated_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (name, payload.notes, now, now),
+            )
+            user_id = cursor.lastrowid
+            api_key = await _generate_unique_key(conn)
+            await conn.execute(
+                "INSERT INTO proxy_api_keys (user_id, api_key, label, enabled, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (user_id, api_key, "default", now),
+            )
+            await conn.commit()
+    except Exception as e:
+        msg = str(e).lower()
+        if "unique" in msg and "name" in msg:
+            raise HTTPException(400, f"name already exists: {name}")
+        logger.exception("create_user failed")
+        raise HTTPException(500, f"create_user failed: {e}")
+
+    await keys_cache.reload()
+    row = await db.fetch_one(
+        "SELECT id, name, notes, enabled, created_at, updated_at "
+        "FROM proxy_users WHERE id = ?",
+        (user_id,),
+    )
+    return await _serialize_user_row(row)
+
+
+async def _generate_unique_key(conn) -> str:
+    """Generate a fresh key, retry up to 3 times on the rare collision."""
+    for _ in range(3):
+        candidate = keys_cache.generate_api_key()
+        async with conn.execute(
+            "SELECT 1 FROM proxy_api_keys WHERE api_key = ? LIMIT 1",
+            (candidate,),
+        ) as cur:
+            existing = await cur.fetchone()
+        if not existing:
+            return candidate
+    raise HTTPException(500, "Failed to generate a unique api key")
+
+
+@router.get("/users/{user_id}")
+async def get_user_detail(
+    user_id: int,
+    _: dict = Depends(require_active_session),
+):
+    row = await db.fetch_one(
+        "SELECT id, name, notes, enabled, created_at, updated_at "
+        "FROM proxy_users WHERE id = ?",
+        (user_id,),
+    )
+    if not row:
+        raise HTTPException(404, "user not found")
+    return await _serialize_user_row(row)
+
+
+@router.put("/users/{user_id}")
+async def update_user(
+    user_id: int,
+    payload: ProxyUserUpdate,
+    _: dict = Depends(require_active_session),
+):
+    fields: List[str] = []
+    params: List[Any] = []
+    if payload.name is not None:
+        fields.append("name = ?")
+        params.append(payload.name.strip())
+    if payload.notes is not None:
+        fields.append("notes = ?")
+        params.append(payload.notes)
+    if payload.enabled is not None:
+        fields.append("enabled = ?")
+        params.append(1 if payload.enabled else 0)
+
+    if not fields:
+        raise HTTPException(400, "no fields to update")
+
+    fields.append("updated_at = ?")
+    params.append(int(time.time()))
+    params.append(user_id)
+
+    try:
+        await db.execute(
+            f"UPDATE proxy_users SET {', '.join(fields)} WHERE id = ?",
+            tuple(params),
+        )
+    except Exception as e:
+        msg = str(e).lower()
+        if "unique" in msg and "name" in msg:
+            raise HTTPException(400, "name already exists")
+        raise
+
+    await keys_cache.reload()
+    return await get_user_detail(user_id)
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(
+    user_id: int,
+    _: dict = Depends(require_active_session),
+):
+    async with db.connection() as conn:
+        # Detach historical request_logs so we don't lose them on cascade.
+        await conn.execute(
+            "UPDATE request_logs SET user_id = NULL WHERE user_id = ?",
+            (user_id,),
+        )
+        cursor = await conn.execute(
+            "DELETE FROM proxy_users WHERE id = ?", (user_id,)
+        )
+        await conn.commit()
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "user not found")
+
+    await keys_cache.reload()
+    return {"ok": True}
+
+
+@router.post("/users/{user_id}/keys")
+async def create_key(
+    user_id: int,
+    payload: ProxyKeyCreate,
+    _: dict = Depends(require_active_session),
+):
+    user = await db.fetch_one("SELECT id FROM proxy_users WHERE id = ?", (user_id,))
+    if not user:
+        raise HTTPException(404, "user not found")
+
+    now = int(time.time())
+    async with db.connection() as conn:
+        api_key = await _generate_unique_key(conn)
+        cursor = await conn.execute(
+            "INSERT INTO proxy_api_keys (user_id, api_key, label, enabled, created_at) "
+            "VALUES (?, ?, ?, 1, ?)",
+            (user_id, api_key, payload.label, now),
+        )
+        key_id = cursor.lastrowid
+        await conn.commit()
+
+    await keys_cache.reload()
+    return {
+        "id": key_id,
+        "api_key": api_key,
+        "label": payload.label,
+        "enabled": True,
+        "created_at": now,
+    }
+
+
+@router.put("/keys/{key_id}")
+async def update_key(
+    key_id: int,
+    payload: ProxyKeyUpdate,
+    _: dict = Depends(require_active_session),
+):
+    fields: List[str] = []
+    params: List[Any] = []
+    if payload.label is not None:
+        fields.append("label = ?")
+        params.append(payload.label)
+    if payload.enabled is not None:
+        fields.append("enabled = ?")
+        params.append(1 if payload.enabled else 0)
+
+    if not fields:
+        raise HTTPException(400, "no fields to update")
+
+    params.append(key_id)
+    await db.execute(
+        f"UPDATE proxy_api_keys SET {', '.join(fields)} WHERE id = ?",
+        tuple(params),
+    )
+    await keys_cache.reload()
+    return {"ok": True}
+
+
+@router.delete("/keys/{key_id}")
+async def delete_key(
+    key_id: int,
+    _: dict = Depends(require_active_session),
+):
+    async with db.connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM proxy_api_keys WHERE id = ?", (key_id,)
+        )
+        await conn.commit()
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "key not found")
+
+    await keys_cache.reload()
+    return {"ok": True}
+
+
+@router.post("/keys/{key_id}/regenerate")
+async def regenerate_key(
+    key_id: int,
+    _: dict = Depends(require_active_session),
+):
+    async with db.connection() as conn:
+        async with conn.execute(
+            "SELECT id FROM proxy_api_keys WHERE id = ?", (key_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            raise HTTPException(404, "key not found")
+        new_key = await _generate_unique_key(conn)
+        await conn.execute(
+            "UPDATE proxy_api_keys SET api_key = ?, last_used_at = NULL WHERE id = ?",
+            (new_key, key_id),
+        )
+        await conn.commit()
+
+    await keys_cache.reload()
+    return {"id": key_id, "api_key": new_key}

@@ -1625,7 +1625,6 @@ const SettingsPage = {
   emits: ["logout"],
   setup(_, { emit }) {
     const settings = reactive({
-      proxy_api_key: "",
       vpn_proxy_url: "",
       log_retention_days: "",
       fake_reasoning_handling: "",
@@ -1643,10 +1642,7 @@ const SettingsPage = {
       try {
         const body = { settings: {} };
         for (const k of Object.keys(settings)) {
-          // Skip masked proxy_api_key (unchanged by the user) so we don't
-          // clobber the real DB value with "sk-****".
-          if (k === "proxy_api_key" && String(settings[k]).includes("****")) continue;
-          // Send every other field — including empty strings — so clearing
+          // Send every field — including empty strings — so clearing
           // an input in the UI actually deletes the DB override and the
           // backend falls back to the .env default.
           body.settings[k] = String(settings[k] ?? "");
@@ -1655,13 +1651,6 @@ const SettingsPage = {
         ElMessage.success("已保存");
         await load();
       } catch (e) { ElMessage.error(e.message); }
-    }
-
-    function generateApiKey() {
-      const arr = new Uint8Array(24);
-      crypto.getRandomValues(arr);
-      const hex = Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("");
-      settings.proxy_api_key = "sk-" + hex;
     }
 
     async function changePwd() {
@@ -1683,7 +1672,7 @@ const SettingsPage = {
     }
 
     onMounted(load);
-    return { settings, pwd, save, changePwd, logout, generateApiKey };
+    return { settings, pwd, save, changePwd, logout };
   },
   template: `
     <div>
@@ -1692,15 +1681,8 @@ const SettingsPage = {
       </div>
 
       <div class="card" style="margin-bottom:16px">
-        <h3 class="card-title">API 访问设置</h3>
+        <h3 class="card-title">网关设置</h3>
         <el-form label-width="160px">
-          <el-form-item label="PROXY_API_KEY">
-            <div style="display:flex;gap:8px;width:100%">
-              <el-input v-model="settings.proxy_api_key" placeholder="客户端访问 /v1/* 的 API Key" style="flex:1" />
-              <el-button @click="generateApiKey">随机生成</el-button>
-            </div>
-            <div class="muted">留空表示沿用 .env 里的值。显示 **** 表示已配置。</div>
-          </el-form-item>
           <el-form-item label="VPN 代理 URL">
             <el-input v-model="settings.vpn_proxy_url" placeholder="http://127.0.0.1:7890 或 socks5://..." />
           </el-form-item>
@@ -1717,7 +1699,7 @@ const SettingsPage = {
           </el-form-item>
           <el-button type="primary" @click="save">保存设置</el-button>
         </el-form>
-        <div class="muted" style="margin-top:12px">部分配置需重启服务后完全生效。</div>
+        <div class="muted" style="margin-top:12px">客户端 API Key 已迁移到"用户管理"页，每个用户独立分配。部分配置需重启服务后完全生效。</div>
       </div>
 
       <div class="card" style="margin-bottom:16px">

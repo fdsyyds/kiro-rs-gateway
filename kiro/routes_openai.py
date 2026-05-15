@@ -36,11 +36,11 @@ from fastapi.security import APIKeyHeader
 from loguru import logger
 
 from kiro.config import (
-    PROXY_API_KEY,
     APP_VERSION,
     VPN_PROXY_URL,
 )
-from kiro.admin.settings_cache import get_effective_proxy_api_key, resolve_proxy_url
+from kiro.admin.settings_cache import resolve_proxy_url
+from kiro.admin import keys_cache
 from kiro.models_openai import (
     OpenAIModel,
     ModelList,
@@ -71,15 +71,22 @@ async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
     """
     Verify API key in Authorization header.
 
-    Expects format: "Bearer {key}". The effective key is resolved dynamically
-    from app_settings.proxy_api_key (admin panel) with fallback to the
-    PROXY_API_KEY environment variable, so changes in the admin panel take
-    effect without a restart.
+    Expects format: "Bearer {key}". Keys are looked up from the in-memory
+    keys_cache (rebuilt whenever the admin panel mutates users/keys), so
+    validation is O(1) and changes take effect on the next reload().
     """
-    effective_key = await get_effective_proxy_api_key(PROXY_API_KEY)
-    if not auth_header or auth_header != f"Bearer {effective_key}":
+    if not auth_header or not auth_header.startswith("Bearer "):
+        logger.warning("Access attempt without Bearer token.")
+        raise HTTPException(status_code=401, detail="Invalid or missing API Key")
+
+    token = auth_header[len("Bearer "):].strip()
+    user = keys_cache.lookup(token)
+    if not user:
         logger.warning("Access attempt with invalid API key.")
         raise HTTPException(status_code=401, detail="Invalid or missing API Key")
+
+    keys_cache.set_current_user_id(user["user_id"])
+    keys_cache.mark_used(user["key_id"])
     return True
 
 

@@ -15,6 +15,8 @@ Tables:
   account_usage_daily  - Aggregated per-day usage for charts
   request_logs         - Recent requests (auto-cleaned after retention window)
   app_settings         - Hot-updatable configuration
+  proxy_users          - Gateway end-users (one row per person/team)
+  proxy_api_keys       - API keys issued to proxy_users (1:N)
 """
 
 import asyncio
@@ -140,6 +142,29 @@ CREATE TABLE IF NOT EXISTS account_info (
     last_refresh_error  TEXT,
     FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS proxy_users (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    notes       TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxy_api_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    api_key      TEXT    NOT NULL UNIQUE,
+    label        TEXT,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    last_used_at INTEGER,
+    created_at   INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES proxy_users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_proxy_api_keys_user ON proxy_api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_proxy_api_keys_enabled ON proxy_api_keys(enabled);
 """
 
 
@@ -192,6 +217,11 @@ async def init_db(db_path: str) -> None:
             await _migrate_add_column(db, "accounts", "weight", "INTEGER NOT NULL DEFAULT 1")
             await _migrate_add_column(db, "account_state", "model_cooldowns_json", "TEXT")
             await _migrate_add_column(db, "request_logs", "tokens", "INTEGER")
+            await _migrate_add_column(db, "request_logs", "user_id", "INTEGER")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_request_logs_user "
+                "ON request_logs(user_id)"
+            )
             await db.commit()
 
             async with db.execute("SELECT COUNT(*) FROM admin_users") as cursor:
