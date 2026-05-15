@@ -201,16 +201,22 @@ async def global_daily_trend(days: int = 7) -> List[Dict[str, Any]]:
 
 
 async def recent_logs(limit: int = 20, account_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    base_sql = (
+        "SELECT rl.id, rl.ts, rl.account_id, rl.model, rl.status_code, "
+        "rl.latency_ms, rl.tokens, rl.error_reason, rl.api_type, "
+        "ai.email AS account_email, a.alias AS account_alias "
+        "FROM request_logs rl "
+        "LEFT JOIN account_info ai ON ai.account_id = rl.account_id "
+        "LEFT JOIN accounts a ON a.id = rl.account_id "
+    )
     if account_id:
         rows = await admin_db.fetch_all(
-            "SELECT id, ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type "
-            "FROM request_logs WHERE account_id = ? ORDER BY ts DESC LIMIT ?",
+            base_sql + "WHERE rl.account_id = ? ORDER BY rl.ts DESC LIMIT ?",
             (account_id, limit),
         )
     else:
         rows = await admin_db.fetch_all(
-            "SELECT id, ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type "
-            "FROM request_logs ORDER BY ts DESC LIMIT ?",
+            base_sql + "ORDER BY rl.ts DESC LIMIT ?",
             (limit,),
         )
     return [dict(r) for r in rows]
@@ -227,38 +233,43 @@ async def search_logs(
     where = []
     params: List[Any] = []
     if account_id:
-        where.append("account_id = ?")
+        where.append("rl.account_id = ?")
         params.append(account_id)
     if model:
-        where.append("model = ?")
+        where.append("rl.model = ?")
         params.append(model)
     if status == "success":
-        where.append("status_code BETWEEN 200 AND 299")
+        where.append("rl.status_code BETWEEN 200 AND 299")
     elif status == "failure":
-        where.append("(status_code IS NULL OR status_code >= 400)")
+        where.append("(rl.status_code IS NULL OR rl.status_code >= 400)")
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 
     count_row = await admin_db.fetch_one(
-        f"SELECT COUNT(*) AS c FROM request_logs {where_sql}",
+        f"SELECT COUNT(*) AS c FROM request_logs rl {where_sql}",
         tuple(params),
     )
     total = count_row["c"] if count_row else 0
 
     summary_row = await admin_db.fetch_one(
         f"SELECT COUNT(*) AS total, "
-        f"SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS success, "
-        f"AVG(CASE WHEN latency_ms IS NOT NULL THEN latency_ms END) AS avg_latency, "
-        f"COALESCE(SUM(tokens),0) AS total_tokens "
-        f"FROM request_logs {where_sql}",
+        f"SUM(CASE WHEN rl.status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS success, "
+        f"AVG(CASE WHEN rl.latency_ms IS NOT NULL THEN rl.latency_ms END) AS avg_latency, "
+        f"COALESCE(SUM(rl.tokens),0) AS total_tokens "
+        f"FROM request_logs rl {where_sql}",
         tuple(params),
     )
 
     offset = max(0, (page - 1) * page_size)
     rows = await admin_db.fetch_all(
-        f"SELECT id, ts, account_id, model, status_code, latency_ms, tokens, error_reason, api_type "
-        f"FROM request_logs {where_sql} "
-        f"ORDER BY ts DESC LIMIT ? OFFSET ?",
+        f"SELECT rl.id, rl.ts, rl.account_id, rl.model, rl.status_code, "
+        f"rl.latency_ms, rl.tokens, rl.error_reason, rl.api_type, "
+        f"ai.email AS account_email, a.alias AS account_alias "
+        f"FROM request_logs rl "
+        f"LEFT JOIN account_info ai ON ai.account_id = rl.account_id "
+        f"LEFT JOIN accounts a ON a.id = rl.account_id "
+        f"{where_sql} "
+        f"ORDER BY rl.ts DESC LIMIT ? OFFSET ?",
         tuple(params) + (page_size, offset),
     )
 

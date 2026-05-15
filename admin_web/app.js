@@ -401,7 +401,11 @@ const DashboardPage = {
             <el-table-column label="时间" width="180">
               <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
             </el-table-column>
-            <el-table-column label="账号" prop="account_id" show-overflow-tooltip />
+            <el-table-column label="账号" show-overflow-tooltip>
+              <template #default="{ row }">
+                {{ row.account_email || row.account_alias || row.account_id }}
+              </template>
+            </el-table-column>
             <el-table-column label="模型" prop="model" show-overflow-tooltip />
             <el-table-column label="状态" prop="status_code" width="100">
               <template #default="{ row }">
@@ -1582,7 +1586,11 @@ const LogsPage = {
           <el-table-column label="时间" width="180">
             <template #default="{ row }">{{ fmtTime(row.ts) }}</template>
           </el-table-column>
-          <el-table-column label="账号" prop="account_id" show-overflow-tooltip />
+          <el-table-column label="账号" show-overflow-tooltip>
+            <template #default="{ row }">
+              {{ row.account_email || row.account_alias || row.account_id }}
+            </template>
+          </el-table-column>
           <el-table-column label="模型" prop="model" show-overflow-tooltip />
           <el-table-column label="API" prop="api_type" width="90" />
           <el-table-column label="状态" width="100">
