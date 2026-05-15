@@ -8,7 +8,8 @@ services:
       # Host binding: 127.0.0.1 only (no LAN exposure).
       # Port 43217 chosen to avoid conflicts with common dev tools / VPN clients.
       # Override with KG_HOST_PORT in your .env to pick a different host port.
-      - "127.0.0.1:${KG_HOST_PORT:-43217}:8000"
+      # Bind interface defaults to loopback. Set KG_HOST_BIND=0.0.0.0 in .env to expose publicly.
+      - "${KG_HOST_BIND:-127.0.0.1}:${KG_HOST_PORT:-43217}:8000"
     environment:
       # Server
       - SERVER_HOST=0.0.0.0
