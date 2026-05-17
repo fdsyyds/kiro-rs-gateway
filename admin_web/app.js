@@ -1756,6 +1756,10 @@ const UsersPage = {
             <template #default="{ row }">{{ fmtNum(row.stats.today_requests) }}</template>
           </el-table-column>
 
+          <el-table-column label="今日 Tokens" width="120">
+            <template #default="{ row }">{{ fmtNum(row.stats.today_tokens) }}</template>
+          </el-table-column>
+
           <el-table-column label="总请求" width="100">
             <template #default="{ row }">{{ fmtNum(row.stats.total_requests) }}</template>
           </el-table-column>

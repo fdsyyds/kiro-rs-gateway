@@ -140,7 +140,8 @@ async def account_model_distribution(
     ]
 
 
-def _today_start_ts() -> int:
+def today_start_ts() -> int:
+    """Unix timestamp of midnight in Asia/Shanghai (UTC+8)."""
     return int(
         datetime.now(_TZ_CN)
         .replace(hour=0, minute=0, second=0, microsecond=0)
@@ -165,7 +166,7 @@ async def user_usage_summary(user_id: int) -> Dict[str, Any]:
     there in the user/api-key feature). The table has an index on user_id
     so these scans stay fast on a single-tenant deployment.
     """
-    today_start = _today_start_ts()
+    today_start = today_start_ts()
     month_start = _month_start_ts()
 
     today_row = await admin_db.fetch_one(

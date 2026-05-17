@@ -959,10 +959,10 @@ async def _serialize_user_row(row) -> Dict[str, Any]:
         "FROM request_logs WHERE user_id = ?",
         (row["id"],),
     )
-    today_start = int(time.time()) - (int(time.time()) % 86400)
+    today_start = stats.today_start_ts()
     today_row = await db.fetch_one(
-        "SELECT COUNT(*) AS total FROM request_logs "
-        "WHERE user_id = ? AND ts >= ?",
+        "SELECT COUNT(*) AS total, COALESCE(SUM(tokens),0) AS tokens "
+        "FROM request_logs WHERE user_id = ? AND ts >= ?",
         (row["id"], today_start),
     )
 
@@ -989,6 +989,7 @@ async def _serialize_user_row(row) -> Dict[str, Any]:
             "total_tokens": total_row["tokens"] if total_row else 0,
             "last_used_at": total_row["last_ts"] if total_row else None,
             "today_requests": today_row["total"] if today_row else 0,
+            "today_tokens": today_row["tokens"] if today_row else 0,
         },
     }
 
