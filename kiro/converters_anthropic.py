@@ -34,6 +34,7 @@ from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicMessage,
     AnthropicTool,
+    TextContentBlock,
 )
 from kiro.converters_core import (
     UnifiedMessage,
@@ -43,6 +44,138 @@ from kiro.converters_core import (
     extract_text_content,
     extract_images_from_content,
 )
+
+
+# Hard cap on how much text a single web_search_tool_result block can
+# contribute after normalization. Search results can balloon to many KB
+# of titles + URLs which would push the request past Kiro's input limit
+# in a long conversation.
+_WEB_SEARCH_TEXT_CAP = 4000
+
+
+def _block_field(block: Any, key: str, default: Any = None) -> Any:
+    """Read a field from either a dict or a Pydantic content block."""
+    if isinstance(block, dict):
+        return block.get(key, default)
+    return getattr(block, key, default)
+
+
+def _block_type(block: Any) -> Optional[str]:
+    return _block_field(block, "type")
+
+
+def _format_server_tool_use(block: Any) -> str:
+    """Turn a server_tool_use block into a single text line."""
+    name = _block_field(block, "name") or "server_tool"
+    raw_input = _block_field(block, "input") or {}
+    if isinstance(raw_input, dict):
+        if name == "web_search":
+            query = raw_input.get("query") or ""
+            if query:
+                return f"[Server tool used: web_search, query={query!r}]"
+        # Generic fallback: include keys only, never values.
+        keys = ", ".join(sorted(raw_input.keys()))
+        return f"[Server tool used: {name}({keys})]"
+    return f"[Server tool used: {name}]"
+
+
+def _format_web_search_result_payload(content: Any) -> str:
+    """Render a web_search_tool_result.content into compact text."""
+    if content is None:
+        return "[Web search returned no content]"
+
+    # Error payload: {"type":"web_search_tool_result_error","error_code":"..."}
+    if isinstance(content, dict):
+        err_type = content.get("type")
+        if err_type == "web_search_tool_result_error":
+            code = content.get("error_code") or "unknown"
+            return f"[Web search failed: {code}]"
+        # Unknown dict shape — fall through to repr.
+        return f"[Web search result: {content}]"
+
+    # Normal case: list of {type:"web_search_result", title, url, ...}
+    if isinstance(content, list):
+        lines: List[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") != "web_search_result":
+                continue
+            title = (item.get("title") or "").strip()
+            url = (item.get("url") or "").strip()
+            if title and url:
+                lines.append(f"- {title} ({url})")
+            elif title:
+                lines.append(f"- {title}")
+            elif url:
+                lines.append(f"- {url}")
+        if not lines:
+            return "[Web search returned no parseable results]"
+
+        text = "[Web search results]\n" + "\n".join(lines)
+        if len(text) > _WEB_SEARCH_TEXT_CAP:
+            text = text[: _WEB_SEARCH_TEXT_CAP] + "\n[...truncated]"
+        return text
+
+    return f"[Web search result: {str(content)[:200]}]"
+
+
+def normalize_server_tool_blocks(
+    messages: List[AnthropicMessage],
+) -> List[AnthropicMessage]:
+    """
+    Rewrite Anthropic native server-tool blocks to plain text.
+
+    Claude Code (and any other client that talks to Anthropic directly with
+    native web_search enabled) records `server_tool_use` and
+    `web_search_tool_result` blocks in the assistant/user history. Kiro
+    doesn't speak these block types, so when the same client switches to
+    use this gateway it would 422 on the next turn.
+
+    This pass walks every message, replaces those two block types with a
+    short text summary, and leaves everything else untouched. Pydantic
+    accepts both block types upstream so they reach this function intact.
+
+    Returns a NEW list — input is not mutated.
+    """
+    out: List[AnthropicMessage] = []
+    rewritten = 0
+
+    for msg in messages:
+        if not isinstance(msg.content, list):
+            out.append(msg)
+            continue
+
+        new_blocks: List[Any] = []
+        changed = False
+
+        for block in msg.content:
+            t = _block_type(block)
+            if t == "server_tool_use":
+                text = _format_server_tool_use(block)
+                new_blocks.append(TextContentBlock(type="text", text=text))
+                changed = True
+                rewritten += 1
+            elif t == "web_search_tool_result":
+                text = _format_web_search_result_payload(
+                    _block_field(block, "content")
+                )
+                new_blocks.append(TextContentBlock(type="text", text=text))
+                changed = True
+                rewritten += 1
+            else:
+                new_blocks.append(block)
+
+        if changed:
+            out.append(msg.model_copy(update={"content": new_blocks}))
+        else:
+            out.append(msg)
+
+    if rewritten:
+        logger.debug(
+            f"normalize_server_tool_blocks: rewrote {rewritten} block(s) to text"
+        )
+    return out
 
 
 def convert_anthropic_content_to_text(content: Any) -> str:

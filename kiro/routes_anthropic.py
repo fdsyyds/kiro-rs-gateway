@@ -159,10 +159,18 @@ async def messages(
     
     if anthropic_version:
         logger.debug(f"Anthropic-Version header: {anthropic_version}")
-    
+
     # Note: prepare_new_request() and log_request_body() are now called by DebugLoggerMiddleware
     # This ensures debug logging works even for requests that fail Pydantic validation (422 errors)
-    
+
+    # Rewrite Anthropic native server-tool blocks (web_search) to plain
+    # text BEFORE any other processing. Clients that previously talked
+    # directly to Anthropic with native web_search enabled may carry
+    # server_tool_use / web_search_tool_result blocks in their history;
+    # Kiro doesn't speak them, so we summarize and continue.
+    from kiro.converters_anthropic import normalize_server_tool_blocks
+    request_data.messages = normalize_server_tool_blocks(request_data.messages)
+
     # Check for truncation recovery opportunities
     from kiro.truncation_state import get_tool_truncation, get_content_truncation
     from kiro.truncation_recovery import generate_truncation_tool_result, generate_truncation_user_message

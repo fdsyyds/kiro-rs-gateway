@@ -162,6 +162,44 @@ class ImageContentBlock(BaseModel):
     source: Union[Base64ImageSource, URLImageSource]
 
 
+# ==================================================================================================
+# Server-side Tool Blocks (Anthropic native tools — web_search, etc.)
+# ==================================================================================================
+#
+# When Claude itself runs a server-side tool (currently web_search), the
+# resulting conversation history contains two extra block types we must
+# accept on input:
+#   - server_tool_use         — the call Claude made
+#   - web_search_tool_result  — the result Anthropic streamed back
+#
+# Kiro doesn't natively understand these blocks, so we accept them here for
+# Pydantic validation and rewrite them to plain text in a normalizer that
+# runs before anthropic_to_kiro(). See converters_anthropic.normalize_*.
+
+
+class ServerToolUseContentBlock(BaseModel):
+    """Server-side tool invocation echoed back in conversation history."""
+
+    type: Literal["server_tool_use"] = "server_tool_use"
+    id: str
+    name: str
+    input: Dict[str, Any] = Field(default_factory=dict)
+
+    model_config = {"extra": "allow"}
+
+
+class WebSearchToolResultContentBlock(BaseModel):
+    """Result block paired with a server_tool_use=web_search call."""
+
+    type: Literal["web_search_tool_result"] = "web_search_tool_result"
+    tool_use_id: str
+    # `content` may be a list of {type:"web_search_result",...} dicts OR a
+    # single error dict {"type":"web_search_tool_result_error", ...}.
+    content: Any = None
+
+    model_config = {"extra": "allow"}
+
+
 # Union type for all content blocks (including images and thinking)
 ContentBlock = Union[
     TextContentBlock,
@@ -170,6 +208,8 @@ ContentBlock = Union[
     ToolUseContentBlock,
     ToolResultContentBlock,
     ToolReferenceContentBlock,
+    ServerToolUseContentBlock,
+    WebSearchToolResultContentBlock,
 ]
 
 
