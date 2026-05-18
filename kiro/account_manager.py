@@ -541,13 +541,20 @@ class AccountManager:
                     machine_id=machine_id,
                 )
             if cred_type == "refresh_token":
-                # Route by provider/auth_method if given, else by presence of
-                # OIDC client credentials.
+                # Route by explicit auth_method first, then fall back to
+                # presence of OIDC client credentials. Matches Kiro-Go: a
+                # social-login export with stale client_id residue must still
+                # go through the Kiro Desktop endpoint.
                 auth_method = (config.get("auth_method") or "").lower()
                 client_id = config.get("client_id")
                 client_secret = config.get("client_secret")
 
-                is_oidc = auth_method == "idc" or bool(client_id and client_secret)
+                if auth_method == "social":
+                    is_oidc = False
+                elif auth_method == "idc":
+                    is_oidc = True
+                else:
+                    is_oidc = bool(client_id and client_secret)
 
                 return KiroAuthManager(
                     refresh_token=config.get("refresh_token"),
@@ -557,6 +564,7 @@ class AccountManager:
                     client_id=client_id if is_oidc else None,
                     client_secret=client_secret if is_oidc else None,
                     machine_id=machine_id,
+                    auth_method=auth_method or None,
                 )
             logger.error(f"Unknown credential type: {cred_type}")
             return None

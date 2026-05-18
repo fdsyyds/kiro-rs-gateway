@@ -127,6 +127,7 @@ class KiroAuthManager:
         sqlite_db: Optional[str] = None,
         api_region: Optional[str] = None,
         machine_id: Optional[str] = None,
+        auth_method: Optional[str] = None,
     ):
         """
         Initializes the authentication manager.
@@ -146,18 +147,30 @@ class KiroAuthManager:
                        overrides the derived host fingerprint and is appended
                        to the UA header so each account looks like a distinct
                        client to Kiro (matches Kiro-Go's MachineId behaviour).
+            auth_method: Explicit auth routing hint ("social" or "idc"). When
+                       set, _detect_auth_type trusts it instead of inferring
+                       from client_id/client_secret. Mirrors Kiro-Go's
+                       behaviour so social-login JSONs that happen to carry
+                       residual OIDC fields still hit the right endpoint.
         """
         self._refresh_token = refresh_token
         self._profile_arn = profile_arn
         self._region = region
         self._creds_file = creds_file
         self._sqlite_db = sqlite_db
-        
+
         # AWS SSO OIDC specific fields
         self._client_id: Optional[str] = client_id
         self._client_secret: Optional[str] = client_secret
         self._scopes: Optional[list] = None  # OAuth scopes for AWS SSO OIDC
         self._sso_region: Optional[str] = None  # SSO region for OIDC token refresh (may differ from API region)
+
+        # Explicit auth method override (from import payload). Preferred over
+        # inference when set to "social" or "idc"; anything else falls back to
+        # the legacy client_id/client_secret based detection.
+        self._explicit_auth_method: Optional[str] = (
+            (auth_method or "").lower() or None
+        )
         
         # Enterprise Kiro IDE specific fields
         self._client_id_hash: Optional[str] = None  # clientIdHash from Enterprise Kiro IDE
@@ -240,11 +253,25 @@ class KiroAuthManager:
     
     def _detect_auth_type(self) -> None:
         """
-        Detects authentication type based on available credentials.
-        
-        AWS SSO OIDC credentials contain clientId and clientSecret.
-        Kiro Desktop credentials do not contain these fields.
+        Determine which refresh endpoint to hit.
+
+        Priority:
+        1. Explicit auth_method from import payload ("social" / "idc"). This
+           wins outright — a social-login export that happens to carry stale
+           clientId/clientSecret fields must still go through the Kiro Desktop
+           refresh endpoint, not AWS SSO OIDC. Mirrors Kiro-Go's behaviour.
+        2. Otherwise infer from credentials: presence of clientId AND
+           clientSecret means AWS SSO OIDC, anything else is Kiro Desktop.
         """
+        if self._explicit_auth_method == "social":
+            self._auth_type = AuthType.KIRO_DESKTOP
+            logger.info("Auth type: Kiro Desktop (explicit auth_method=social)")
+            return
+        if self._explicit_auth_method == "idc":
+            self._auth_type = AuthType.AWS_SSO_OIDC
+            logger.info("Auth type: AWS SSO OIDC (explicit auth_method=idc)")
+            return
+
         if self._client_id and self._client_secret:
             self._auth_type = AuthType.AWS_SSO_OIDC
             logger.info("Detected auth type: AWS SSO OIDC (kiro-cli)")
