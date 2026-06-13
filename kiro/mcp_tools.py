@@ -751,3 +751,417 @@ async def handle_native_web_search(
             }
         
         return JSONResponse(content=full_response)
+
+
+# ==================================================================================================
+# Path A v2: Model-Driven Native WebSearch (Anthropic)
+# ==================================================================================================
+#
+# The original handle_native_web_search() bypasses the model entirely: it scrapes
+# a query from messages[0], calls MCP, and emits the raw result list as a text
+# block. The model never runs, so there is no reasoning and no synthesized answer.
+#
+# This v2 path restores the real Anthropic behaviour: the model decides what to
+# search, the results are fed back as a tool_result, and the model's thinking +
+# synthesized answer are streamed to the client.
+
+
+def convert_native_web_search_to_function_tool(tools):
+    """Replace Anthropic native web_search tool(s) with a plain function tool.
+
+    Native server-side tools (type="web_search_20250305") are not understood by
+    Kiro, but a normal function tool named "web_search" is. We swap them so the
+    model can decide to call web_search like any other tool.
+
+    Args:
+        tools: List of AnthropicTool (or None)
+
+    Returns:
+        Tuple of (new_tools, had_native)
+    """
+    from kiro.models_anthropic import AnthropicTool
+
+    if not tools:
+        return tools, False
+
+    had_native = False
+    new_tools = []
+    for tool in tools:
+        ttype = getattr(tool, "type", None)
+        tname = getattr(tool, "name", "")
+        is_native_ws = (
+            (ttype is not None and str(ttype).startswith("web_search"))
+            or (tname == "web_search" and ttype is not None)
+        )
+        if is_native_ws:
+            had_native = True
+            new_tools.append(AnthropicTool(
+                name="web_search",
+                description="Search the web for current information. Use when you need up-to-date data from the internet.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query"}
+                    },
+                    "required": ["query"],
+                },
+            ))
+        else:
+            new_tools.append(tool)
+
+    return new_tools, had_native
+
+
+def extract_web_search_tooluse(message_dict):
+    """Return (tool_use_id, query) for the first web_search tool_use, else None.
+
+    Args:
+        message_dict: Anthropic message dict (as produced by
+            collect_anthropic_response), with a "content" list of blocks.
+
+    Returns:
+        (tool_use_id, query) tuple, or None when there is no usable web_search call.
+    """
+    content = message_dict.get("content") if isinstance(message_dict, dict) else None
+    if not isinstance(content, list):
+        return None
+
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use" and block.get("name") == "web_search":
+            query = (block.get("input") or {}).get("query", "")
+            if isinstance(query, str) and query.strip():
+                return block.get("id", ""), query.strip()
+
+    return None
+
+
+def build_second_turn_request(request_data, tool_use_id, query, summary_text):
+    """Build the second-turn request feeding search results back to the model.
+
+    Appends an assistant message carrying the web_search tool_use and a user
+    message carrying the tool_result (the search summary), then removes the
+    web_search tool so the model cannot search again within this request.
+
+    The original request_data is NOT mutated (uses model_copy).
+
+    Args:
+        request_data: Original AnthropicMessagesRequest
+        tool_use_id: ID linking tool_use and tool_result
+        query: The query the model chose
+        summary_text: Formatted search results to feed back
+
+    Returns:
+        A new AnthropicMessagesRequest for the second round-trip.
+    """
+    from kiro.models_anthropic import AnthropicMessage
+
+    assistant_msg = AnthropicMessage(role="assistant", content=[
+        {"type": "tool_use", "id": tool_use_id, "name": "web_search", "input": {"query": query}},
+    ])
+    user_msg = AnthropicMessage(role="user", content=[
+        {"type": "tool_result", "tool_use_id": tool_use_id, "content": summary_text},
+    ])
+
+    new_messages = list(request_data.messages) + [assistant_msg, user_msg]
+
+    new_tools = None
+    if request_data.tools:
+        new_tools = [t for t in request_data.tools if getattr(t, "name", "") != "web_search"]
+        if not new_tools:
+            new_tools = None
+
+    return request_data.model_copy(update={"messages": new_messages, "tools": new_tools})
+
+
+async def emit_message_dict_as_sse(message_dict, model):
+    """Synthesize an Anthropic SSE event sequence from a full message dict.
+
+    Used for the passthrough case (model chose not to search): we already have
+    the complete assistant message from a non-streaming collect, so we replay it
+    as a stream for clients that requested streaming.
+
+    Args:
+        message_dict: Anthropic message dict with "content" list of blocks.
+        model: Model name to include in message_start.
+
+    Yields:
+        SSE formatted strings.
+    """
+    from kiro.streaming_anthropic import format_sse_event
+
+    message_id = message_dict.get("id") or f"msg_{uuid.uuid4().hex[:24]}"
+    content_blocks = message_dict.get("content") or []
+    usage = message_dict.get("usage") or {}
+    input_tokens = usage.get("input_tokens", 0)
+    output_tokens = usage.get("output_tokens", 0)
+    stop_reason = message_dict.get("stop_reason") or "end_turn"
+
+    yield format_sse_event("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": message_id,
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        },
+    })
+
+    chunk_size = 100
+    for index, block in enumerate(content_blocks):
+        btype = block.get("type")
+
+        if btype == "thinking":
+            thinking_text = block.get("thinking", "") or ""
+            yield format_sse_event("content_block_start", {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": block.get("signature", ""),
+                },
+            })
+            for i in range(0, len(thinking_text), chunk_size):
+                yield format_sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": thinking_text[i:i + chunk_size]},
+                })
+            yield format_sse_event("content_block_stop", {"type": "content_block_stop", "index": index})
+
+        elif btype == "text":
+            text = block.get("text", "") or ""
+            yield format_sse_event("content_block_start", {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "text", "text": ""},
+            })
+            for i in range(0, len(text), chunk_size):
+                yield format_sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "text_delta", "text": text[i:i + chunk_size]},
+                })
+            yield format_sse_event("content_block_stop", {"type": "content_block_stop", "index": index})
+
+        elif btype == "tool_use":
+            yield format_sse_event("content_block_start", {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": block.get("id", ""),
+                    "name": block.get("name", ""),
+                    "input": {},
+                },
+            })
+            yield format_sse_event("content_block_delta", {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": json.dumps(block.get("input", {}), ensure_ascii=False),
+                },
+            })
+            yield format_sse_event("content_block_stop", {"type": "content_block_stop", "index": index})
+
+    yield format_sse_event("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": output_tokens},
+    })
+    yield format_sse_event("message_stop", {"type": "message_stop"})
+
+
+def _tokenizer_inputs(request_data):
+    """Serialize messages/tools/system for token estimation."""
+    msgs = [m.model_dump() for m in request_data.messages]
+    tools = [t.model_dump() for t in request_data.tools] if request_data.tools else None
+    if isinstance(request_data.system, list):
+        system = [b.model_dump() if hasattr(b, "model_dump") else b for b in request_data.system]
+    else:
+        system = request_data.system
+    return msgs, tools, system
+
+
+async def _kiro_collect(request, account, request_data):
+    """One non-streaming Kiro round-trip; returns an Anthropic message dict."""
+    from kiro.http_client import KiroHttpClient
+    from kiro.converters_anthropic import anthropic_to_kiro
+    from kiro.utils import generate_conversation_id
+    from kiro.auth import AuthType
+    from kiro.config import VPN_PROXY_URL
+    from kiro.admin.settings_cache import resolve_proxy_url
+    from kiro.streaming_anthropic import collect_anthropic_response
+
+    auth_manager = account.auth_manager
+    conv = generate_conversation_id()
+    profile_arn = ""
+    if auth_manager.auth_type == AuthType.KIRO_DESKTOP and auth_manager.profile_arn:
+        profile_arn = auth_manager.profile_arn
+    payload = anthropic_to_kiro(request_data, conv, profile_arn)
+    url = f"{auth_manager.api_host}/generateAssistantResponse"
+    proxy_url = resolve_proxy_url(account.config.get("proxy_url", ""), VPN_PROXY_URL) or None
+    http_client = KiroHttpClient(
+        auth_manager,
+        shared_client=request.app.state.http_client,
+        proxy_url=proxy_url,
+    )
+    try:
+        resp = await http_client.request_with_retry("POST", url, payload, stream=True)
+        if resp.status_code != 200:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+            raise RuntimeError(f"Kiro returned status {resp.status_code}")
+        msgs, tools, system = _tokenizer_inputs(request_data)
+        return await collect_anthropic_response(
+            resp, request_data.model, account.model_cache, auth_manager,
+            request_messages=msgs, request_tools=tools, request_system=system,
+        )
+    finally:
+        await http_client.close()
+
+
+async def _kiro_stream(request, account, request_data):
+    """One streaming Kiro round-trip; yields Anthropic SSE strings."""
+    from kiro.http_client import KiroHttpClient
+    from kiro.converters_anthropic import anthropic_to_kiro
+    from kiro.utils import generate_conversation_id
+    from kiro.auth import AuthType
+    from kiro.config import VPN_PROXY_URL
+    from kiro.admin.settings_cache import resolve_proxy_url
+    from kiro.streaming_anthropic import stream_kiro_to_anthropic
+
+    auth_manager = account.auth_manager
+    conv = generate_conversation_id()
+    profile_arn = ""
+    if auth_manager.auth_type == AuthType.KIRO_DESKTOP and auth_manager.profile_arn:
+        profile_arn = auth_manager.profile_arn
+    payload = anthropic_to_kiro(request_data, conv, profile_arn)
+    url = f"{auth_manager.api_host}/generateAssistantResponse"
+    proxy_url = resolve_proxy_url(account.config.get("proxy_url", ""), VPN_PROXY_URL) or None
+    http_client = KiroHttpClient(
+        auth_manager,
+        shared_client=request.app.state.http_client,
+        proxy_url=proxy_url,
+    )
+    try:
+        resp = await http_client.request_with_retry("POST", url, payload, stream=True)
+        if resp.status_code != 200:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+            raise RuntimeError(f"Kiro returned status {resp.status_code}")
+        msgs, tools, system = _tokenizer_inputs(request_data)
+        async for chunk in stream_kiro_to_anthropic(
+            resp, request_data.model, account.model_cache, auth_manager,
+            request_messages=msgs, request_tools=tools, request_system=system,
+        ):
+            yield chunk
+    finally:
+        await http_client.close()
+
+
+async def handle_native_web_search_anthropic(request, request_data, account):
+    """Model-driven native web_search handler (Path A v2).
+
+    Two Kiro round-trips:
+      1. Expose web_search as a normal function tool and let the model decide
+         whether/what to search (non-streaming collect).
+      2. If the model called web_search, execute it via MCP, feed the results
+         back as a tool_result, and stream the model's thinking + synthesized
+         answer to the client.
+
+    If the model did not search, the first response is returned as-is.
+
+    Args:
+        request: FastAPI Request (for app.state.http_client)
+        request_data: AnthropicMessagesRequest
+        account: Account (auth_manager, model_cache, config)
+
+    Returns:
+        StreamingResponse or JSONResponse
+    """
+    from fastapi.responses import JSONResponse, StreamingResponse
+    from kiro.streaming_anthropic import format_sse_event
+
+    new_tools, _had_native = convert_native_web_search_to_function_tool(request_data.tools)
+
+    # First round-trip is always non-streaming: we must inspect the full message
+    # to see whether the model emitted a web_search tool_use.
+    first_rd = request_data.model_copy(update={"tools": new_tools, "stream": False})
+    try:
+        first = await _kiro_collect(request, account, first_rd)
+    except Exception as e:
+        logger.error(f"Native web_search first call failed: {e}")
+        return JSONResponse(status_code=502, content={
+            "type": "error",
+            "error": {"type": "api_error", "message": f"web_search first call failed: {e}"},
+        })
+
+    found = extract_web_search_tooluse(first)
+
+    if not found:
+        # Model chose not to search - return its direct answer.
+        logger.info("Native web_search (Path A v2): model did not search, passthrough")
+        if request_data.stream:
+            async def passthrough_gen():
+                async for ev in emit_message_dict_as_sse(first, request_data.model):
+                    yield ev
+            return StreamingResponse(
+                passthrough_gen(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            )
+        return JSONResponse(content=first)
+
+    tool_use_id, query = found
+    logger.info(f"WebSearch (Path A v2 - model-driven) query: {query}")
+
+    _mcp_id, results = await call_kiro_mcp_api(query, account.auth_manager)
+    if results is None:
+        logger.error("MCP API call failed for native web_search (Path A v2)")
+        return JSONResponse(status_code=502, content={
+            "type": "error",
+            "error": {"type": "api_error", "message": "Web search failed. Please try again."},
+        })
+
+    summary = generate_search_summary(query, results)
+    base_for_second = request_data.model_copy(update={"tools": new_tools})
+    second_rd = build_second_turn_request(base_for_second, tool_use_id, query, summary)
+
+    if request_data.stream:
+        async def search_gen():
+            try:
+                async for ev in _kiro_stream(request, account, second_rd.model_copy(update={"stream": True})):
+                    yield ev
+            except Exception as e:
+                logger.error(f"Native web_search second (stream) call failed: {e}")
+                yield format_sse_event("error", {
+                    "type": "error",
+                    "error": {"type": "api_error", "message": str(e)},
+                })
+        return StreamingResponse(
+            search_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
+
+    try:
+        second = await _kiro_collect(request, account, second_rd.model_copy(update={"stream": False}))
+    except Exception as e:
+        logger.error(f"Native web_search second call failed: {e}")
+        return JSONResponse(status_code=502, content={
+            "type": "error",
+            "error": {"type": "api_error", "message": f"web_search synthesis failed: {e}"},
+        })
+    return JSONResponse(content=second)

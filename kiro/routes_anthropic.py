@@ -57,7 +57,7 @@ from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
-from kiro.mcp_tools import handle_native_web_search
+from kiro.mcp_tools import handle_native_web_search, handle_native_web_search_anthropic
 
 # Import debug_logger
 try:
@@ -322,10 +322,9 @@ async def messages(
                             }
                         }
                     )
-                auth_manager = account.auth_manager
-                
-                logger.info("Detected native Anthropic web_search (Path A), routing to MCP API")
-                return await handle_native_web_search(request, request_data, auth_manager, api_format="anthropic")
+
+                logger.info("Detected native Anthropic web_search (Path A), routing to model-driven handler")
+                return await handle_native_web_search_anthropic(request, request_data, account)
     
     # ==============================================================================
     # Account System: Account System Failover or Legacy Mode

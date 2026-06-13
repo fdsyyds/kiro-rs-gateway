@@ -2517,5 +2517,52 @@ class TestCountTokensEndpoint:
         data = response.json()
         assert "input_tokens" in data
         assert data["input_tokens"] > 0
-        
+
         print("✅ max_tokens is NOT required for count_tokens")
+
+
+class TestNativeWebSearchRouting:
+    """Tests for native Anthropic web_search Path A routing (model-driven v2)."""
+
+    def test_native_web_search_routes_to_model_driven_handler(self, test_client, valid_proxy_api_key):
+        """
+        What it does: A request carrying a native web_search tool is routed to
+                      handle_native_web_search_anthropic (Path A v2).
+        Purpose: Ensure the model-driven handler is wired into the /v1/messages route.
+        """
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from fastapi.responses import JSONResponse
+
+        sentinel = JSONResponse(content={"routed": "model-driven"})
+
+        # Make account retrieval deterministic: an account with a truthy auth_manager.
+        am = test_client.app.state.account_manager
+        original_get_first = am.get_first_account
+        fake_account = MagicMock()
+        fake_account.auth_manager = MagicMock()
+        am.get_first_account = MagicMock(return_value=fake_account)
+
+        print("Action: POST /v1/messages with native web_search tool...")
+        try:
+            with patch(
+                "kiro.routes_anthropic.handle_native_web_search_anthropic",
+                new=AsyncMock(return_value=sentinel),
+            ) as mock_handler:
+                response = test_client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": valid_proxy_api_key},
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 1024,
+                        "messages": [{"role": "user", "content": "今天东京天气?"}],
+                        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                    },
+                )
+        finally:
+            am.get_first_account = original_get_first
+
+        print(f"Status: {response.status_code}")
+        assert mock_handler.called
+        assert response.json() == {"routed": "model-driven"}
+        # The handler is called with (request, request_data, account)
+        assert mock_handler.call_args[0][2] is fake_account

@@ -600,3 +600,460 @@ class TestOpenAISSEEmulation:
         
         print("Checking for usage information...")
         assert any('"usage"' in chunk for chunk in chunks)
+
+
+# ==================================================================================================
+# Path A v2: Model-Driven Native WebSearch Helpers
+# ==================================================================================================
+
+def _block_field(block, field):
+    """Read a field from a content block that may be a dict OR a Pydantic model."""
+    if isinstance(block, dict):
+        return block.get(field)
+    return getattr(block, field, None)
+
+
+@pytest.fixture
+def ws_account(mock_auth_manager):
+    """Minimal account stub for Path A v2 tests.
+
+    The shared `mock_account` fixture in conftest is currently broken (its
+    Account(...) call uses fields the dataclass no longer accepts), and our
+    helpers only need auth_manager / model_cache / config, so we build a small
+    self-contained stub instead.
+    """
+    acct = MagicMock()
+    acct.auth_manager = mock_auth_manager
+    acct.model_cache = MagicMock()
+    acct.config = {}
+    return acct
+
+
+class TestConvertNativeWebSearchTool:
+    """Tests for convert_native_web_search_to_function_tool."""
+
+    def test_converts_native_tool_to_function_tool(self):
+        """
+        What it does: Native server-side web_search tool becomes a plain function tool.
+        Purpose: Kiro understands function tools, not Anthropic server-side tools.
+        """
+        print("Setup: native web_search tool...")
+        from kiro.mcp_tools import convert_native_web_search_to_function_tool
+        from kiro.models_anthropic import AnthropicTool
+
+        tools = [AnthropicTool(type="web_search_20250305", name="web_search", max_uses=5)]
+
+        print("Action: converting...")
+        new_tools, had_native = convert_native_web_search_to_function_tool(tools)
+
+        print(f"had_native={had_native}, count={len(new_tools)}")
+        assert had_native is True
+        assert len(new_tools) == 1
+        t = new_tools[0]
+        assert t.type is None
+        assert t.name == "web_search"
+        assert t.input_schema is not None
+        assert "query" in t.input_schema["properties"]
+
+    def test_keeps_other_tools_untouched(self):
+        """
+        What it does: Non-web_search tools are passed through unchanged.
+        Purpose: We must not break other client tools (read_file etc.).
+        """
+        print("Setup: read_file + native web_search...")
+        from kiro.mcp_tools import convert_native_web_search_to_function_tool
+        from kiro.models_anthropic import AnthropicTool
+
+        other = AnthropicTool(name="read_file", input_schema={"type": "object", "properties": {}})
+        ws = AnthropicTool(type="web_search_20250305", name="web_search")
+
+        new_tools, had_native = convert_native_web_search_to_function_tool([other, ws])
+
+        assert had_native is True
+        names = [t.name for t in new_tools]
+        assert "read_file" in names and "web_search" in names
+        rf = next(t for t in new_tools if t.name == "read_file")
+        assert rf.input_schema == {"type": "object", "properties": {}}
+
+    def test_no_native_returns_false(self):
+        """
+        What it does: Returns had_native=False when there's no native web_search.
+        Purpose: Caller can tell whether anything was converted.
+        """
+        print("Setup: only read_file...")
+        from kiro.mcp_tools import convert_native_web_search_to_function_tool
+        from kiro.models_anthropic import AnthropicTool
+
+        other = AnthropicTool(name="read_file", input_schema={"type": "object", "properties": {}})
+        new_tools, had_native = convert_native_web_search_to_function_tool([other])
+
+        assert had_native is False
+        assert len(new_tools) == 1
+
+    def test_none_tools(self):
+        """
+        What it does: None tools -> (None, False).
+        Purpose: Guard against requests with no tools.
+        """
+        from kiro.mcp_tools import convert_native_web_search_to_function_tool
+        new_tools, had_native = convert_native_web_search_to_function_tool(None)
+        assert new_tools is None
+        assert had_native is False
+
+
+class TestExtractWebSearchTooluse:
+    """Tests for extract_web_search_tooluse."""
+
+    def test_finds_web_search_call(self):
+        """
+        What it does: Finds the web_search tool_use and returns (id, query).
+        Purpose: Detect that the model decided to search.
+        """
+        print("Setup: message with thinking + web_search tool_use...")
+        from kiro.mcp_tools import extract_web_search_tooluse
+        msg = {"content": [
+            {"type": "thinking", "thinking": "need to search"},
+            {"type": "tool_use", "id": "srvtoolu_x", "name": "web_search", "input": {"query": "weather tokyo"}},
+        ]}
+        assert extract_web_search_tooluse(msg) == ("srvtoolu_x", "weather tokyo")
+
+    def test_returns_none_when_no_web_search(self):
+        """
+        What it does: Returns None when there's only text.
+        Purpose: Passthrough when the model answered directly.
+        """
+        from kiro.mcp_tools import extract_web_search_tooluse
+        msg = {"content": [{"type": "text", "text": "hi"}]}
+        assert extract_web_search_tooluse(msg) is None
+
+    def test_ignores_other_tools(self):
+        """
+        What it does: Other tool_use blocks are ignored.
+        Purpose: We only auto-execute web_search, not client tools.
+        """
+        from kiro.mcp_tools import extract_web_search_tooluse
+        msg = {"content": [{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a"}}]}
+        assert extract_web_search_tooluse(msg) is None
+
+    def test_empty_query_returns_none(self):
+        """
+        What it does: web_search without a usable query -> None.
+        Purpose: Don't fire an empty search.
+        """
+        from kiro.mcp_tools import extract_web_search_tooluse
+        msg = {"content": [{"type": "tool_use", "id": "t", "name": "web_search", "input": {}}]}
+        assert extract_web_search_tooluse(msg) is None
+
+
+class TestBuildSecondTurnRequest:
+    """Tests for build_second_turn_request."""
+
+    def _base_request(self):
+        from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage, AnthropicTool
+        return AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="今天东京天气?")],
+            tools=[AnthropicTool(
+                name="web_search", description="x",
+                input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            )],
+            stream=True,
+        )
+
+    def test_appends_tooluse_and_toolresult(self):
+        """
+        What it does: Appends assistant(tool_use) + user(tool_result).
+        Purpose: Feed search results back to the model for synthesis.
+        """
+        print("Setup: base request...")
+        from kiro.mcp_tools import build_second_turn_request
+        rd = self._base_request()
+
+        out = build_second_turn_request(rd, "srvtoolu_x", "tokyo weather", "<web_search>...results...</web_search>")
+
+        assert len(out.messages) == 3
+        assert out.messages[1].role == "assistant"
+        assert out.messages[2].role == "user"
+        a_blocks = out.messages[1].content
+        assert any(_block_field(b, "type") == "tool_use" and _block_field(b, "name") == "web_search" for b in a_blocks)
+        u_blocks = out.messages[2].content
+        assert any(_block_field(b, "type") == "tool_result" and _block_field(b, "tool_use_id") == "srvtoolu_x" for b in u_blocks)
+
+    def test_drops_web_search_tool(self):
+        """
+        What it does: web_search tool is removed from the second-turn tools.
+        Purpose: Prevent the model from searching again within this request.
+        """
+        from kiro.mcp_tools import build_second_turn_request
+        rd = self._base_request()
+        out = build_second_turn_request(rd, "id", "q", "summary")
+        names = [t.name for t in (out.tools or [])]
+        assert "web_search" not in names
+
+    def test_original_request_not_mutated(self):
+        """
+        What it does: The original request_data is untouched.
+        Purpose: Avoid side effects on the caller's object.
+        """
+        from kiro.mcp_tools import build_second_turn_request
+        rd = self._base_request()
+        _ = build_second_turn_request(rd, "id", "q", "summary")
+        assert len(rd.messages) == 1
+        assert any(t.name == "web_search" for t in rd.tools)
+
+    def test_anthropic_to_kiro_accepts_second_turn(self):
+        """
+        What it does: The second-turn request converts cleanly to a Kiro payload,
+                      and the search summary survives into the payload as text.
+        Purpose: This is the load-bearing assumption of the whole feature - Kiro
+                 must accept tool_result content. When web_search is the only tool
+                 and gets removed, strip_all_tool_content() converts the result to text.
+        """
+        print("Setup: build second-turn request and convert...")
+        from kiro.mcp_tools import build_second_turn_request
+        from kiro.converters_anthropic import anthropic_to_kiro
+
+        rd = self._base_request()
+        out = build_second_turn_request(rd, "id1", "q", "SEARCH_SUMMARY_TEXT_MARKER")
+
+        payload = anthropic_to_kiro(out, "conv-id", "")
+
+        assert "conversationState" in payload
+        blob = json.dumps(payload, ensure_ascii=False)
+        print(f"Marker present in payload: {'SEARCH_SUMMARY_TEXT_MARKER' in blob}")
+        assert "SEARCH_SUMMARY_TEXT_MARKER" in blob
+
+
+class TestEmitMessageDictAsSse:
+    """Tests for emit_message_dict_as_sse (passthrough streaming)."""
+
+    @pytest.mark.asyncio
+    async def test_emits_text_message(self):
+        """
+        What it does: A text-only message dict becomes a valid SSE stream.
+        Purpose: Stream the direct answer when the model didn't search.
+        """
+        from kiro.mcp_tools import emit_message_dict_as_sse
+        msg = {"id": "msg_1", "model": "m", "content": [{"type": "text", "text": "hello world"}],
+               "usage": {"input_tokens": 3, "output_tokens": 2}}
+        events = [e async for e in emit_message_dict_as_sse(msg, "m")]
+        blob = "".join(events)
+        assert "message_start" in blob
+        assert "text_delta" in blob and "hello" in blob
+        assert "message_stop" in blob
+
+    @pytest.mark.asyncio
+    async def test_emits_thinking_and_tooluse(self):
+        """
+        What it does: thinking + tool_use blocks are emitted with correct delta types.
+        Purpose: Preserve reasoning and non-web_search tool calls during passthrough.
+        """
+        from kiro.mcp_tools import emit_message_dict_as_sse
+        msg = {"id": "m", "model": "m", "content": [
+            {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+            {"type": "tool_use", "id": "t", "name": "read_file", "input": {"path": "a"}},
+        ], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        blob = "".join([e async for e in emit_message_dict_as_sse(msg, "m")])
+        assert "thinking_delta" in blob
+        assert "input_json_delta" in blob and "read_file" in blob
+
+
+class TestKiroCallWrappers:
+    """Tests for _kiro_collect / _kiro_stream plumbing."""
+
+    @pytest.mark.asyncio
+    async def test_kiro_collect_returns_dict_and_closes(self, ws_account):
+        """
+        What it does: _kiro_collect returns collect_anthropic_response's dict and closes the client.
+        Purpose: Verify the non-streaming round-trip plumbing.
+        """
+        from kiro import mcp_tools
+        from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage
+
+        rd = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5", max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="hi")], stream=False,
+        )
+        request = MagicMock()
+        request.app.state.http_client = MagicMock()
+
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_client = MagicMock()
+        mock_client.request_with_retry = AsyncMock(return_value=mock_resp)
+        mock_client.close = AsyncMock()
+
+        fixed = {"id": "msg_x", "content": [{"type": "text", "text": "hi"}], "usage": {}}
+
+        with patch("kiro.http_client.KiroHttpClient", return_value=mock_client), \
+             patch("kiro.converters_anthropic.anthropic_to_kiro", return_value={"dummy": True}), \
+             patch("kiro.streaming_anthropic.collect_anthropic_response", new=AsyncMock(return_value=fixed)):
+            result = await mcp_tools._kiro_collect(request, ws_account, rd)
+
+        assert result == fixed
+        mock_client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_kiro_stream_yields_and_closes(self, ws_account):
+        """
+        What it does: _kiro_stream yields chunks from stream_kiro_to_anthropic and closes the client.
+        Purpose: Verify the streaming round-trip plumbing.
+        """
+        from kiro import mcp_tools
+        from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage
+
+        rd = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5", max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="hi")], stream=True,
+        )
+        request = MagicMock()
+        request.app.state.http_client = MagicMock()
+
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_client = MagicMock()
+        mock_client.request_with_retry = AsyncMock(return_value=mock_resp)
+        mock_client.close = AsyncMock()
+
+        async def fake_stream(*args, **kwargs):
+            yield "event: a\ndata: 1\n\n"
+            yield "event: b\ndata: 2\n\n"
+
+        with patch("kiro.http_client.KiroHttpClient", return_value=mock_client), \
+             patch("kiro.converters_anthropic.anthropic_to_kiro", return_value={"dummy": True}), \
+             patch("kiro.streaming_anthropic.stream_kiro_to_anthropic", new=fake_stream):
+            chunks = [c async for c in mcp_tools._kiro_stream(request, ws_account, rd)]
+
+        assert chunks == ["event: a\ndata: 1\n\n", "event: b\ndata: 2\n\n"]
+        mock_client.close.assert_awaited_once()
+
+
+class TestHandleNativeWebSearchAnthropic:
+    """Tests for the model-driven orchestrator (Path A v2)."""
+
+    def _request(self, stream):
+        from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage, AnthropicTool
+        return AnthropicMessagesRequest(
+            model="claude-sonnet-4.5", max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="今天东京天气?")],
+            tools=[AnthropicTool(type="web_search_20250305", name="web_search")],
+            stream=stream,
+        )
+
+    @pytest.mark.asyncio
+    async def test_passthrough_no_search_nonstream(self, ws_account):
+        """
+        What it does: Model answered without searching -> first response returned as JSON, MCP not called.
+        Purpose: Don't force a search when the model didn't ask for one.
+        """
+        from kiro import mcp_tools
+        from fastapi.responses import JSONResponse
+
+        rd = self._request(stream=False)
+        request = MagicMock()
+        first_dict = {"id": "msg_1", "content": [{"type": "text", "text": "4"}],
+                      "usage": {}, "stop_reason": "end_turn"}
+        mock_mcp = AsyncMock()
+
+        with patch("kiro.mcp_tools._kiro_collect", new=AsyncMock(return_value=first_dict)), \
+             patch("kiro.mcp_tools.call_kiro_mcp_api", new=mock_mcp):
+            resp = await mcp_tools.handle_native_web_search_anthropic(request, rd, ws_account)
+
+        assert isinstance(resp, JSONResponse)
+        assert json.loads(resp.body) == first_dict
+        mock_mcp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_search_flow_nonstream(self, ws_account):
+        """
+        What it does: Model searched -> MCP executed -> second collect's synthesized
+                      answer (thinking + text) returned; second request drops web_search.
+        Purpose: Core behaviour - search results feed back, model reasons and answers.
+        """
+        from kiro import mcp_tools
+        from fastapi.responses import JSONResponse
+
+        rd = self._request(stream=False)
+        request = MagicMock()
+
+        first_dict = {"id": "m1", "content": [
+            {"type": "thinking", "thinking": "need to search"},
+            {"type": "tool_use", "id": "srvtoolu_a", "name": "web_search", "input": {"query": "tokyo weather today"}},
+        ], "usage": {}}
+        second_dict = {"id": "m2", "content": [
+            {"type": "thinking", "thinking": "based on results"},
+            {"type": "text", "text": "東京は晴れです"},
+        ], "usage": {}, "stop_reason": "end_turn"}
+        results = {"results": [{"title": "Weather", "url": "http://x", "snippet": "sunny"}], "totalResults": 1}
+
+        collect_calls = []
+
+        async def fake_collect(request_arg, account_arg, rd_arg):
+            collect_calls.append(rd_arg)
+            return first_dict if len(collect_calls) == 1 else second_dict
+
+        mock_mcp = AsyncMock(return_value=("srvtoolu_mcp", results))
+
+        with patch("kiro.mcp_tools._kiro_collect", new=fake_collect), \
+             patch("kiro.mcp_tools.call_kiro_mcp_api", new=mock_mcp):
+            resp = await mcp_tools.handle_native_web_search_anthropic(request, rd, ws_account)
+
+        assert isinstance(resp, JSONResponse)
+        assert json.loads(resp.body) == second_dict
+        mock_mcp.assert_awaited_once()
+        assert mock_mcp.call_args[0][0] == "tokyo weather today"
+        second_request = collect_calls[1]
+        names = [t.name for t in (second_request.tools or [])]
+        assert "web_search" not in names
+
+    @pytest.mark.asyncio
+    async def test_search_flow_stream(self, ws_account):
+        """
+        What it does: Streaming search flow returns a StreamingResponse fed by _kiro_stream.
+        Purpose: Real-time thinking + answer streaming after search.
+        """
+        from kiro import mcp_tools
+        from fastapi.responses import StreamingResponse
+
+        rd = self._request(stream=True)
+        request = MagicMock()
+        first_dict = {"id": "m1", "content": [
+            {"type": "tool_use", "id": "srvtoolu_a", "name": "web_search", "input": {"query": "tokyo weather"}},
+        ], "usage": {}}
+        results = {"results": [{"title": "W", "url": "http://x", "snippet": "sunny"}], "totalResults": 1}
+
+        async def fake_stream(request_arg, account_arg, rd_arg):
+            yield 'event: content_block_delta\ndata: {"text":"sunny"}\n\n'
+
+        with patch("kiro.mcp_tools._kiro_collect", new=AsyncMock(return_value=first_dict)), \
+             patch("kiro.mcp_tools.call_kiro_mcp_api", new=AsyncMock(return_value=("id", results))), \
+             patch("kiro.mcp_tools._kiro_stream", new=fake_stream):
+            resp = await mcp_tools.handle_native_web_search_anthropic(request, rd, ws_account)
+            assert isinstance(resp, StreamingResponse)
+            # Consume the stream INSIDE the patch context: the StreamingResponse
+            # generator is lazy and only calls _kiro_stream when iterated.
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+        assert "sunny" in "".join(chunks)
+
+    @pytest.mark.asyncio
+    async def test_mcp_failure_returns_502(self, ws_account):
+        """
+        What it does: MCP failure surfaces as a 502 error response.
+        Purpose: Fail clearly instead of returning a broken answer.
+        """
+        from kiro import mcp_tools
+
+        rd = self._request(stream=False)
+        request = MagicMock()
+        first_dict = {"id": "m1", "content": [
+            {"type": "tool_use", "id": "t", "name": "web_search", "input": {"query": "latest news"}},
+        ], "usage": {}}
+
+        with patch("kiro.mcp_tools._kiro_collect", new=AsyncMock(return_value=first_dict)), \
+             patch("kiro.mcp_tools.call_kiro_mcp_api", new=AsyncMock(return_value=(None, None))):
+            resp = await mcp_tools.handle_native_web_search_anthropic(request, rd, ws_account)
+
+        assert resp.status_code == 502
