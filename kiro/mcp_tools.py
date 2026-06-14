@@ -156,8 +156,16 @@ async def call_kiro_mcp_api(
         
         mcp_url = f"{auth_manager.q_host}/mcp"
         logger.debug(f"Calling MCP API: {mcp_url}")
-        
-        async with httpx.AsyncClient(timeout=60.0) as client:
+
+        # Route the web-search call through the account proxy too, so it stays
+        # consistent with token refresh (auth.py) and forwarding (http_client.py).
+        # Honor HTTP(S)_PROXY env vars only when no explicit proxy is set.
+        proxy_url = auth_manager.proxy_url
+        async with httpx.AsyncClient(
+            timeout=60.0,
+            proxy=proxy_url,
+            trust_env=(proxy_url is None),
+        ) as client:
             response = await client.post(mcp_url, json=mcp_request, headers=headers)
             
             if response.status_code != 200:
