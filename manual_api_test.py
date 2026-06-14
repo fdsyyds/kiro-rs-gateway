@@ -51,7 +51,7 @@ SSO_REGION = None
 AWS_SSO_OIDC_TOKEN_URL = None  # Will be set when SSO_REGION is known
 
 REFRESH_TOKEN = os.getenv("REFRESH_TOKEN")
-PROFILE_ARN = os.getenv("PROFILE_ARN", "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK")
+PROFILE_ARN = os.getenv("PROFILE_ARN", "arn:aws:codewhisperer:us-east-1:123456789012:profile/abc123")
 KIRO_CREDS_FILE = os.getenv("KIRO_CREDS_FILE", "")
 KIRO_CLI_DB_FILE = os.getenv("KIRO_CLI_DB_FILE", "")
 
