@@ -5,11 +5,11 @@ services:
       dockerfile: Dockerfile
     container_name: kiro-gateway-admin
     ports:
-      # Host binding: 127.0.0.1 only (no LAN exposure).
+      # Host binding: 0.0.0.0 (publicly accessible by default — works out of the box).
       # Port 43217 chosen to avoid conflicts with common dev tools / VPN clients.
       # Override with KG_HOST_PORT in your .env to pick a different host port.
-      # Bind interface defaults to loopback. Set KG_HOST_BIND=0.0.0.0 in .env to expose publicly.
-      - "${KG_HOST_BIND:-127.0.0.1}:${KG_HOST_PORT:-43217}:8000"
+      # Set KG_HOST_BIND=127.0.0.1 in your .env to restrict to local-only access.
+      - "${KG_HOST_BIND:-0.0.0.0}:${KG_HOST_PORT:-43217}:8000"
     environment:
       # Server
       - SERVER_HOST=0.0.0.0

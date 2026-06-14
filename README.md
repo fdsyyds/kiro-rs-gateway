@@ -108,11 +108,13 @@ docker compose up -d --build
 docker compose logs -f      # 看到 "Application ready" 即成功
 ```
 
-默认只监听宿主机 `127.0.0.1:43217`(不对外网开放)。验证:
+默认监听 `0.0.0.0:43217`,**开箱即外网可访问**(想限制为仅本机,在 `.env` 设 `KG_HOST_BIND=127.0.0.1`)。验证:
 
 ```bash
 curl http://127.0.0.1:43217/health
 ```
+
+> ⚠️ 既然默认对公网开放,**首次登录后请立刻把 `admin/admin` 改掉**(见[首次使用](#-首次使用)),这是唯一防线。
 
 ### 源码运行
 
@@ -243,7 +245,7 @@ print(resp.content[0].text)
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `PROXY_API_KEY` | `my-super-secret-password-123` | 初始兜底密钥;正式用法是后台建密钥,后台值会接管 |
-| `KG_HOST_BIND` | `127.0.0.1` | (仅 Compose)宿主机绑定网卡,设 `0.0.0.0` 才对公网开放 |
+| `KG_HOST_BIND` | `0.0.0.0` | (仅 Compose)宿主机绑定网卡,默认对公网开放;设 `127.0.0.1` 限制为仅本机 |
 | `KG_HOST_PORT` | `43217` | (仅 Compose)宿主机端口 |
 | `ADMIN_DB_PATH` | `/app/data/admin.db` | SQLite 数据库路径 |
 | `VPN_PROXY_URL` | 空 | 访问 AWS 的代理,支持 `http://` 和 `socks5://` |
