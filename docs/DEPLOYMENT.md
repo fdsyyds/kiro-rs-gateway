@@ -64,11 +64,9 @@ Kiro 走的是 AWS CodeWhisperer 接口,**国内网络直连会被墙**。如果
 ### 3.1 拉取代码
 
 ```bash
-git clone git@gitee.com:ssscdx/kiro-gateway-admin.git
+git clone <你的仓库地址>     # 替换成你自己的 Git 仓库地址
 cd kiro-gateway-admin
 ```
-
-> GitHub 私有镜像:`git@github.com:sxiaoF/kiro-gateway-admin.git`(需协作者权限)。
 
 ### 3.2 准备 `.env`
 
@@ -133,7 +131,7 @@ curl http://127.0.0.1:43217/health
 适合本地开发或不想用 Docker 的场景。
 
 ```bash
-git clone git@gitee.com:ssscdx/kiro-gateway-admin.git
+git clone <你的仓库地址>     # 替换成你自己的 Git 仓库地址
 cd kiro-gateway-admin
 
 # 建议用虚拟环境

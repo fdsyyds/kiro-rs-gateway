@@ -99,7 +99,7 @@ Kiro Gateway 把 Kiro / CodeWhisperer 后端封装成标准的 OpenAI 和 Anthro
 ### Docker Compose(推荐)
 
 ```bash
-git clone git@gitee.com:ssscdx/kiro-gateway-admin.git
+git clone <你的仓库地址>     # 替换成你自己的 Git 仓库地址
 cd kiro-gateway-admin
 
 cp .env.example .env        # 按需编辑,国内服务器记得配 VPN_PROXY_URL
@@ -119,7 +119,7 @@ curl http://127.0.0.1:43217/health
 ### 源码运行
 
 ```bash
-git clone git@gitee.com:ssscdx/kiro-gateway-admin.git
+git clone <你的仓库地址>     # 替换成你自己的 Git 仓库地址
 cd kiro-gateway-admin
 
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
