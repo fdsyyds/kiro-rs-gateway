@@ -274,7 +274,11 @@ async def refresh_account_info(
         except Exception as e:
             return AccountInfoResult(ok=False, error=f"Token refresh failed: {e}")
 
-    client = KiroHttpClient(auth_manager, shared_client=None)
+    client = KiroHttpClient(
+        auth_manager,
+        shared_client=None,
+        proxy_url=auth_manager.proxy_url,
+    )
     try:
         try:
             usage_payload = await _get_usage_limits(auth_manager, client)

@@ -522,6 +522,9 @@ class AccountManager:
         config = account.config
         cred_type = account.type
         machine_id = config.get("machine_id")
+        proxy_url = settings_cache.resolve_proxy_url(
+            config.get("proxy_url", ""), VPN_PROXY_URL
+        ) or None
 
         try:
             if cred_type == "json":
@@ -531,6 +534,7 @@ class AccountManager:
                     region=config.get("region", "us-east-1"),
                     api_region=config.get("api_region"),
                     machine_id=machine_id,
+                    proxy_url=proxy_url,
                 )
             if cred_type == "sqlite":
                 return KiroAuthManager(
@@ -539,6 +543,7 @@ class AccountManager:
                     region=config.get("region", "us-east-1"),
                     api_region=config.get("api_region"),
                     machine_id=machine_id,
+                    proxy_url=proxy_url,
                 )
             if cred_type == "refresh_token":
                 # Route by explicit auth_method first, then fall back to
@@ -565,6 +570,7 @@ class AccountManager:
                     client_secret=client_secret if is_oidc else None,
                     machine_id=machine_id,
                     auth_method=auth_method or None,
+                    proxy_url=proxy_url,
                 )
             logger.error(f"Unknown credential type: {cred_type}")
             return None

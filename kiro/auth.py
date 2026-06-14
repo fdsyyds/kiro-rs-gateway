@@ -128,6 +128,7 @@ class KiroAuthManager:
         api_region: Optional[str] = None,
         machine_id: Optional[str] = None,
         auth_method: Optional[str] = None,
+        proxy_url: Optional[str] = None,
     ):
         """
         Initializes the authentication manager.
@@ -158,6 +159,17 @@ class KiroAuthManager:
         self._region = region
         self._creds_file = creds_file
         self._sqlite_db = sqlite_db
+
+        # Proxy for token-refresh HTTP calls. Normalized to include a scheme so
+        # httpx accepts it. Refresh endpoints (Kiro Desktop / AWS SSO OIDC) must
+        # honor the per-account proxy too, otherwise refreshes go direct even
+        # when forwarded traffic is proxied (breaks GFW-blocked deployments).
+        if proxy_url:
+            self._proxy_url: Optional[str] = (
+                proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+            )
+        else:
+            self._proxy_url = None
 
         # AWS SSO OIDC specific fields
         self._client_id: Optional[str] = client_id
@@ -736,7 +748,10 @@ class KiroAuthManager:
             "User-Agent": f"KiroIDE-0.7.45-{self._fingerprint}",
         }
         
-        async with httpx.AsyncClient(timeout=30) as client:
+        # Honor HTTP(S)_PROXY env vars only when no explicit proxy is set, so
+        # refresh stays consistent with the forwarding client (http_client.py).
+        trust_env = self._proxy_url is None
+        async with httpx.AsyncClient(timeout=30, proxy=self._proxy_url, trust_env=trust_env) as client:
             response = await client.post(self._refresh_url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json()
@@ -853,7 +868,10 @@ class KiroAuthManager:
         logger.debug(f"AWS SSO OIDC refresh request: url={url}, sso_region={sso_region}, "
                      f"api_region={self._region}, client_id={self._client_id[:8]}...")
         
-        async with httpx.AsyncClient(timeout=30) as client:
+        # Honor HTTP(S)_PROXY env vars only when no explicit proxy is set, so
+        # refresh stays consistent with the forwarding client (http_client.py).
+        trust_env = self._proxy_url is None
+        async with httpx.AsyncClient(timeout=30, proxy=self._proxy_url, trust_env=trust_env) as client:
             response = await client.post(url, json=payload, headers=headers)
             
             # Log response details for debugging (especially on errors)
@@ -981,7 +999,12 @@ class KiroAuthManager:
     def profile_arn(self) -> Optional[str]:
         """AWS CodeWhisperer profile ARN."""
         return self._profile_arn
-    
+
+    @property
+    def proxy_url(self) -> Optional[str]:
+        """Normalized proxy URL used for token-refresh calls (None if direct)."""
+        return self._proxy_url
+
     @property
     def region(self) -> str:
         """AWS region."""
