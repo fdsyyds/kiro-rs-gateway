@@ -143,7 +143,6 @@ PROFILE_ARN: str = os.getenv("PROFILE_ARN", "")
 # - Environment variables: Falls back to this SSO region
 #
 # For manual override of API region, use KIRO_API_REGION environment variable.
-# See: https://github.com/jwadow/kiro-gateway/issues/132
 REGION: str = os.getenv("KIRO_REGION", "us-east-1")
 
 # Path to credentials file (optional, alternative to .env)
@@ -585,7 +584,7 @@ STATE_SAVE_INTERVAL_SECONDS: int = int(os.getenv("STATE_SAVE_INTERVAL_SECONDS", 
 
 APP_VERSION: str = "2.4-dev.10"
 APP_TITLE: str = "Kiro Gateway"
-APP_DESCRIPTION: str = "Proxy gateway for Kiro API (Amazon Q Developer / AWS CodeWhisperer). OpenAI and Anthropic compatible. Made by @jwadow"
+APP_DESCRIPTION: str = "Proxy gateway for Kiro API (Amazon Q Developer / AWS CodeWhisperer). OpenAI and Anthropic compatible, with a built-in admin panel."
 
 
 def get_kiro_refresh_url(region: str) -> str:

@@ -112,8 +112,8 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     elif original_message == "Improperly formed request." and reason in (None, "UNKNOWN", "null"):
         # Generic 400 error
         user_message = (
-            "Kiro API rejected the request. If problem persists, open issue with info and attached debug logs at:"
-            "https://github.com/jwadow/kiro-gateway/issues"
+            "Kiro API rejected the request. If the problem persists, "
+            "enable DEBUG_MODE=errors and check the debug logs for details."
         )
 
     # Future error enhancements can be added here:

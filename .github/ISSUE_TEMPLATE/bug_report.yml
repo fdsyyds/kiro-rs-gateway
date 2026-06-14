@@ -7,8 +7,8 @@ body:
     attributes:
       value: |
         ## Before submitting
-        
-        Please enable debug logging to help me fix the issue faster:
+
+        Please enable debug logging to help diagnose the issue faster:
         1. Add `DEBUG_MODE=errors` to your `.env` file
         2. Restart the gateway
         3. Reproduce the error
